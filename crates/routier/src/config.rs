@@ -60,11 +60,6 @@ impl AppPaths {
             });
         }
 
-        #[cfg(windows)]
-        let strategy =
-            etcetera::choose_native_strategy().map_err(|e| ConfigError::BaseDirs(e.to_string()))?;
-
-        #[cfg(not(windows))]
         let strategy =
             etcetera::choose_base_strategy().map_err(|e| ConfigError::BaseDirs(e.to_string()))?;
 
