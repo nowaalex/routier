@@ -1,3 +1,9 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "integration tests use unwrap/expect for assertions"
+)]
+
 use std::collections::BTreeMap;
 
 use indexmap::IndexMap;

@@ -16,11 +16,21 @@ categories = ["command-line-utilities", "development-tools"]
 
 [workspace.lints.rust]
 unsafe_code = "forbid"
-missing_debug_implementations = "warn"
+missing_debug_implementations = "deny"
 
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+unimplemented = "deny"
+unreachable = "deny"
+dbg_macro = "deny"
+allow_attributes_without_reason = "warn"
+clone_on_ref_ptr = "warn"
+str_to_string = "warn"
 module_name_repetitions = "allow"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
@@ -42,6 +52,7 @@ indexmap = { version = "2.15", features = ["serde"] }
 insta = { version = "1.49", features = ["json"] }
 predicates = "3.1"
 process-wrap = { version = "11.1", features = ["std"] }
+proptest = "1.12"
 regex-lite = "0.1"
 schemars = { version = "1.2", features = ["indexmap2"] }
 serde = { version = "1.0", features = ["derive"] }

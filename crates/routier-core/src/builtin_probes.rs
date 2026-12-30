@@ -42,14 +42,15 @@ impl BuiltinProbeRecipe {
                 ProbeParseOutcome::Verified(None)
             };
         }
-        if let Some(id_re) = self.identity_regex {
-            let re = Regex::new(id_re).expect("builtin identity regex is valid");
-            if !re.is_match(trimmed) {
-                return ProbeParseOutcome::IdentityMismatch;
-            }
+        if let Some(id_re) = self.identity_regex
+            && let Ok(re) = Regex::new(id_re)
+            && !re.is_match(trimmed)
+        {
+            return ProbeParseOutcome::IdentityMismatch;
         }
-        let ver_re = Regex::new(self.version_regex).expect("builtin version regex is valid");
-        if let Some(caps) = ver_re.captures(trimmed) {
+        if let Ok(ver_re) = Regex::new(self.version_regex)
+            && let Some(caps) = ver_re.captures(trimmed)
+        {
             let val = caps
                 .get(1)
                 .or_else(|| caps.get(0))
@@ -316,9 +317,38 @@ pub const BUILTIN_PROBES: &[BuiltinProbeRecipe] = &[
 ];
 
 /// Look up an audited built-in probe recipe by its closed enum ID.
+///
+/// Exhaustive match guarantees at compile time that every `BuiltinProbeId`
+/// maps to a valid static recipe without panicking or bounds checks.
 pub fn lookup_builtin_probe(id: BuiltinProbeId) -> &'static BuiltinProbeRecipe {
-    BUILTIN_PROBES
-        .iter()
-        .find(|r| r.id == id)
-        .expect("every BuiltinProbeId variant has a recipe")
+    let idx = match id {
+        BuiltinProbeId::Rustc => 0,
+        BuiltinProbeId::Cargo => 1,
+        BuiltinProbeId::CargoNextest => 2,
+        BuiltinProbeId::Just => 3,
+        BuiltinProbeId::Node => 4,
+        BuiltinProbeId::Pnpm => 5,
+        BuiltinProbeId::Bun => 6,
+        BuiltinProbeId::Deno => 7,
+        BuiltinProbeId::Clang => 8,
+        BuiltinProbeId::Gcc => 9,
+        BuiltinProbeId::Mold => 10,
+        BuiltinProbeId::LdLld => 11,
+        BuiltinProbeId::Python3 => 12,
+        BuiltinProbeId::Uv => 13,
+        BuiltinProbeId::Ruff => 14,
+        BuiltinProbeId::Zig => 15,
+        BuiltinProbeId::Go => 16,
+        BuiltinProbeId::Git => 17,
+        BuiltinProbeId::Docker => 18,
+        BuiltinProbeId::Podman => 19,
+        BuiltinProbeId::WasmPack => 20,
+        BuiltinProbeId::RustAnalyzer => 21,
+        BuiltinProbeId::CargoFuzz => 22,
+        BuiltinProbeId::Rg => 23,
+        BuiltinProbeId::Fd => 24,
+        BuiltinProbeId::AstGrep => 25,
+        BuiltinProbeId::Yq => 26,
+    };
+    &BUILTIN_PROBES[idx]
 }

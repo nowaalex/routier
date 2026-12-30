@@ -19,7 +19,7 @@ clap_complete.workspace = true
 etcetera.workspace = true
 indexmap.workspace = true
 process-wrap.workspace = true
-routier-core = { path = "../routier-core" }
+routier-core = { version = "0.1.0", path = "../routier-core" }
 schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true
@@ -37,6 +37,7 @@ dunce.workspace = true
 assert_cmd.workspace = true
 insta.workspace = true
 predicates.workspace = true
+proptest.workspace = true
 
 [lints]
 workspace = true

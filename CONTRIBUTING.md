@@ -2,10 +2,21 @@
 
 ## Development
 
+Run the full local quality gate via [`just`](https://github.com/casey/just):
+
+```sh
+just check       # fmt, strict clippy, nextest, schemas, pack-check, cargo-deny, cargo-shear, taplo, shellcheck
+just proptest    # 512 random property-test cases per invariant
+just fmt         # format Rust (rustfmt.toml) and TOML (taplo)
+```
+
+Or without `just`:
+
 ```sh
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
+cargo deny check
 ```
 
 After changing any schema-backed types in `routier-core`, regenerate the JSON Schemas:

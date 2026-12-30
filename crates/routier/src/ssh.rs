@@ -69,17 +69,20 @@ pub fn fetch_fleet(
 
     // Local host is always immediate
     let local_name = local_facts.host.clone();
-    results.lock().expect("mutex").insert(
-        local_name.clone(),
-        HostFetchResult {
-            host: local_name.clone(),
-            online: true,
-            received_at: Some(now),
-            facts: Some(local_facts),
-            which: local_which,
-            error: None,
-        },
-    );
+    results
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(
+            local_name.clone(),
+            HostFetchResult {
+                host: local_name.clone(),
+                online: true,
+                received_at: Some(now),
+                facts: Some(local_facts),
+                which: local_which,
+                error: None,
+            },
+        );
 
     let remotes: Vec<String> = host_order
         .iter()
@@ -122,7 +125,7 @@ pub fn fetch_fleet(
                             Ok(resp) => {
                                 unreach_ref
                                     .lock()
-                                    .expect("mutex")
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .push((host.clone(), None));
                                 if let Some(ref f) = resp.facts {
                                     write_cache_best_effort(
@@ -146,19 +149,24 @@ pub fn fetch_fleet(
                             Err(err) => {
                                 unreach_ref
                                     .lock()
-                                    .expect("mutex")
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
                                     .push((host.clone(), Some(now_unix())));
                                 fallback_cached(&host, cache, &err)
                             }
                         }
                     };
-                    results_ref.lock().expect("mutex").insert(host, res);
+                    results_ref
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert(host, res);
                 });
             }
         });
     }
 
-    let updates = unreach_updates.into_inner().expect("mutex");
+    let updates = unreach_updates
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     if !updates.is_empty() {
         for (h, ts) in updates {
             match ts {
@@ -173,7 +181,9 @@ pub fn fetch_fleet(
         write_cache_best_effort(&cache.unreachable(), &unreach);
     }
 
-    let mut map = results.into_inner().expect("mutex");
+    let mut map = results
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     host_order
         .into_iter()
         .filter_map(|h| map.remove(&h))

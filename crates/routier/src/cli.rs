@@ -176,32 +176,37 @@ fn execute(cli: Cli) -> Result<i32, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?;
     let repo_root = find_repo_root(&cwd);
 
-    // Commands that don't require full probing
-    match &cli.command {
+    // Commands that don't require loading config/probing
+    match cli.command {
         Some(Commands::Completions { shell }) => {
             let mut cmd = Cli::command();
-            clap_complete::generate(*shell, &mut cmd, "routier", &mut io::stdout());
-            return Ok(0);
+            clap_complete::generate(shell, &mut cmd, "routier", &mut io::stdout());
+            Ok(0)
         }
         #[cfg(feature = "schema")]
-        Some(Commands::Schema { write_dir }) => {
-            return cmd_schema(write_dir.as_deref());
-        }
-        Some(Commands::Init { force }) => {
-            return cmd_init(*force);
-        }
-        _ => {}
+        Some(Commands::Schema { write_dir }) => cmd_schema(write_dir.as_deref()),
+        Some(Commands::Init { force }) => cmd_init(force),
+        other => execute_with_env(
+            Cli {
+                command: other,
+                ..cli
+            },
+            &cwd,
+            repo_root.as_deref(),
+        ),
     }
+}
 
-    let env = load_environment(&cwd).map_err(|e| e.to_string())?;
+fn execute_with_env(cli: Cli, cwd: &Path, repo_root: Option<&Path>) -> Result<i32, String> {
+    let env = load_environment(cwd).map_err(|e| e.to_string())?;
     let cache = env.paths.cache();
 
     match cli.command {
-        Some(Commands::Rpc) => cmd_rpc(&env, repo_root.as_deref()),
+        Some(Commands::Rpc) => cmd_rpc(&env, repo_root),
         Some(Commands::Pack { action }) => cmd_pack(&env, action, cli.json),
         Some(Commands::Trust { path, revoke, list }) => cmd_trust(
             &env.paths.trust_file,
-            repo_root.as_deref().unwrap_or(&cwd),
+            repo_root.unwrap_or(cwd),
             path,
             revoke,
             list,
@@ -228,7 +233,7 @@ fn execute(cli: Cli) -> Result<i32, String> {
                 &env.catalog,
                 &env.user,
                 &env.repo_ctx,
-                repo_root.as_deref(),
+                repo_root,
                 &cache,
                 &ProbeOptions {
                     fresh: cli.fresh,
@@ -273,7 +278,7 @@ fn execute(cli: Cli) -> Result<i32, String> {
                 &env.catalog,
                 &env.user,
                 &env.repo_ctx,
-                repo_root.as_deref(),
+                repo_root,
                 &cache,
                 &ProbeOptions {
                     fresh: cli.fresh,
@@ -298,7 +303,7 @@ fn execute(cli: Cli) -> Result<i32, String> {
                 &env.catalog,
                 &env.user,
                 &env.repo_ctx,
-                repo_root.as_deref(),
+                repo_root,
                 &cache,
                 &ProbeOptions {
                     fresh: cli.fresh,
@@ -327,15 +332,14 @@ fn execute(cli: Cli) -> Result<i32, String> {
                 &env.catalog,
                 &env.user,
                 &env.repo_ctx,
-                repo_root.as_deref(),
+                repo_root,
                 &cache,
                 &ProbeOptions {
                     fresh: cli.fresh,
                     ..ProbeOptions::default()
                 },
             );
-            let local_which =
-                check_specific_tools(&tools, &env.catalog, &facts, repo_root.as_deref());
+            let local_which = check_specific_tools(&tools, &env.catalog, &facts, repo_root);
             let results = fetch_fleet(
                 &env.user,
                 facts,
@@ -379,7 +383,7 @@ fn execute(cli: Cli) -> Result<i32, String> {
                 &env.catalog,
                 &env.user,
                 &env.repo_ctx,
-                repo_root.as_deref(),
+                repo_root,
                 &cache,
                 &ProbeOptions {
                     fresh: cli.fresh,
@@ -436,7 +440,7 @@ fn execute(cli: Cli) -> Result<i32, String> {
                 &env.catalog,
                 &env.user,
                 &env.repo_ctx,
-                repo_root.as_deref(),
+                repo_root,
                 &cache,
                 &ProbeOptions {
                     fresh: true,
@@ -488,7 +492,7 @@ fn execute(cli: Cli) -> Result<i32, String> {
                 &env.catalog,
                 &env.user,
                 &env.repo_ctx,
-                repo_root.as_deref(),
+                repo_root,
                 &cache,
                 &ProbeOptions {
                     fresh,
@@ -524,9 +528,9 @@ fn execute(cli: Cli) -> Result<i32, String> {
             }
             Ok(0)
         }
-        Some(Commands::Completions { .. } | Commands::Init { .. }) => unreachable!(),
+        Some(Commands::Completions { .. } | Commands::Init { .. }) => Ok(0),
         #[cfg(feature = "schema")]
-        Some(Commands::Schema { .. }) => unreachable!(),
+        Some(Commands::Schema { .. }) => Ok(0),
     }
 }
 
@@ -633,7 +637,7 @@ fn cmd_pack(env: &crate::config::LoadedEnv, action: PackCmd, as_json: bool) -> R
                     .map_err(|e| format!("TOML error in {}:\n{e}", p.display()))?;
                 vec![parsed]
             } else {
-                all_builtin_packs()
+                all_builtin_packs()?
             };
 
             let reports: Vec<_> = packs.iter().map(|p| validate_pack(p, &leak_ctx)).collect();

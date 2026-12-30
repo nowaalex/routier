@@ -430,7 +430,9 @@ fn run_version_probes_bounded(
             s.spawn(|| {
                 loop {
                     let idx = {
-                        let mut guard = next_idx.lock().expect("mutex poisoned");
+                        let mut guard = next_idx
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
                         let i = *guard;
                         if i >= tasks.len() {
                             break;
@@ -440,18 +442,18 @@ fn run_version_probes_bounded(
                     };
                     let (tool, found, strategy) = &tasks[idx];
                     let (status, ver) = probe_one_version(found, strategy);
-                    results.lock().expect("mutex poisoned").push((
-                        tool.id.clone(),
-                        found.clone(),
-                        status,
-                        ver,
-                    ));
+                    results
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push((tool.id.clone(), found.clone(), status, ver));
                 }
             });
         }
     });
 
-    results.into_inner().expect("mutex poisoned")
+    results
+        .into_inner()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
 fn probe_one_version(

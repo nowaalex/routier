@@ -10,7 +10,7 @@ env:
 
 jobs:
   check:
-    name: Format, Clippy & Shellcheck
+    name: Format, Clippy, Deny & Lint
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -21,6 +21,7 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
       - run: shellcheck install.sh
+      - uses: EmbarkStudios/cargo-deny-action@v2
 
   test:
     name: Test (${{ matrix.os }})

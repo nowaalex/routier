@@ -30,6 +30,9 @@ pub enum ConfigError {
 
     #[error("unknown pack '{id}' (not a built-in pack and not an existing local TOML path)")]
     UnknownPack { id: String },
+
+    #[error("{0}")]
+    BuiltinPack(String),
 }
 
 /// Resolved filesystem paths for Routier configuration, cache, and state.
@@ -123,7 +126,8 @@ pub fn load_environment(cwd: &Path) -> Result<LoadedEnv, ConfigError> {
 
     let mut owned_packs: Vec<(String, LayerTrust, PackFile)> = Vec::new();
     for pref in &pack_refs {
-        if let Some(builtin) = load_builtin_pack(pref) {
+        if let Some(res) = load_builtin_pack(pref) {
+            let builtin = res.map_err(ConfigError::BuiltinPack)?;
             owned_packs.push((pref.clone(), LayerTrust::BuiltIn, builtin));
             continue;
         }

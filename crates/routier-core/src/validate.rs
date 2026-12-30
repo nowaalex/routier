@@ -146,22 +146,20 @@ fn check_text(
         ));
     }
 
-    let ip_re = Regex::new(
+    if let Ok(ip_re) = Regex::new(
         r"\b(?:10|100|127|172\.(?:1[6-9]|2\d|3[01])|192\.168)\.\d{1,3}\.\d{1,3}(?:\.\d{1,3})?\b",
-    )
-    .expect("valid ip regex");
-    if let Some(m) = ip_re.find(text) {
+    ) && let Some(m) = ip_re.find(text)
+    {
         issues.push(err(
             field,
             format!("possible private/mesh IP leak '{}'", m.as_str()),
         ));
     }
 
-    let home_re = Regex::new(
+    if let Ok(home_re) = Regex::new(
         r"(?:/home/[A-Za-z0-9._-]+|/Users/[A-Za-z0-9._-]+|[A-Za-z]:\\Users\\[A-Za-z0-9._-]+)",
-    )
-    .expect("valid home path regex");
-    if let Some(m) = home_re.find(text) {
+    ) && let Some(m) = home_re.find(text)
+    {
         issues.push(err(
             field,
             format!("possible personal home path leak '{}'", m.as_str()),

@@ -206,7 +206,8 @@ macro_rules! validated_string_newtype {
 
             pub fn parse(raw: impl Into<String>) -> Result<Self, String> {
                 let s = raw.into();
-                let re = Regex::new(Self::PATTERN).expect("valid static pattern");
+                let re = Regex::new(Self::PATTERN)
+                    .map_err(|e| format!("invalid pattern for {}: {e}", stringify!($name)))?;
                 if re.is_match(&s) {
                     Ok(Self(s))
                 } else {

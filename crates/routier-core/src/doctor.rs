@@ -83,9 +83,14 @@ pub fn evaluate_doctor(
     }
 
     for (rule_id, rule) in rules {
-        let applicable: Vec<&HostDoctorSnapshot> = hosts
+        let applicable: Vec<(&HostDoctorSnapshot, &HostFacts)> = hosts
             .iter()
-            .filter(|s| s.online && s.facts.is_some() && matches_scope(rule, s, repo))
+            .filter_map(|s| {
+                if !s.online || !matches_scope(rule, s, repo) {
+                    return None;
+                }
+                s.facts.as_ref().map(|f| (s, f))
+            })
             .collect();
 
         if applicable.is_empty() {
@@ -98,8 +103,7 @@ pub fn evaluate_doctor(
         match &rule.assert {
             DoctorAssert::SameFleet => {
                 let mut vals: BTreeMap<String, String> = BTreeMap::new();
-                for snap in &applicable {
-                    let facts = snap.facts.as_ref().expect("filtered");
+                for (snap, facts) in &applicable {
                     let v = extract_fact(facts, fact_str).unwrap_or_else(|| "unset".to_owned());
                     vals.insert(snap.host.clone(), v);
                 }
@@ -123,8 +127,7 @@ pub fn evaluate_doctor(
                 }
             }
             DoctorAssert::Present { value: want } => {
-                for snap in &applicable {
-                    let facts = snap.facts.as_ref().expect("filtered");
+                for (snap, facts) in &applicable {
                     let val = extract_fact(facts, fact_str);
                     let is_present = val.as_deref().is_some_and(|v| !v.is_empty() && v != "no");
                     if *want && !is_present {
@@ -145,8 +148,7 @@ pub fn evaluate_doctor(
                 }
             }
             DoctorAssert::Eq { value: want_eq } => {
-                for snap in &applicable {
-                    let facts = snap.facts.as_ref().expect("filtered");
+                for (snap, facts) in &applicable {
                     let val = extract_fact(facts, fact_str);
                     let got = val.as_deref().unwrap_or("");
                     if got != want_eq {
@@ -173,8 +175,7 @@ pub fn evaluate_doctor(
                 }
             }
             DoctorAssert::Min { value: want_min } => {
-                for snap in &applicable {
-                    let facts = snap.facts.as_ref().expect("filtered");
+                for (snap, facts) in &applicable {
                     let val = extract_fact(facts, fact_str);
                     match val.as_deref() {
                         Some(got)
@@ -196,8 +197,7 @@ pub fn evaluate_doctor(
                 }
             }
             DoctorAssert::Max { value: want_max } => {
-                for snap in &applicable {
-                    let facts = snap.facts.as_ref().expect("filtered");
+                for (snap, facts) in &applicable {
                     let val = extract_fact(facts, fact_str);
                     match val.as_deref() {
                         Some(got)

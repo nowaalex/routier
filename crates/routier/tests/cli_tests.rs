@@ -1,3 +1,10 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    reason = "integration tests use unwrap/expect/panic for assertions"
+)]
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
@@ -252,7 +259,7 @@ fn home_cwd_does_not_exclude_user_bin_dirs_and_repo_bin_is_still_excluded() {
 
 #[test]
 fn deterministic_render_snapshots_for_agent_tree_and_minimal_views() {
-    let packs = all_builtin_packs();
+    let packs = all_builtin_packs().unwrap();
     let layers: Vec<PackLayer<'_>> = packs
         .iter()
         .map(|p| PackLayer {

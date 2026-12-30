@@ -25,21 +25,21 @@ pub const DEFAULT_PACK_IDS: &[&str] = &[
 ];
 
 /// Load a built-in pack by ID (e.g. `"std/rust"`).
-pub fn load_builtin_pack(id: &str) -> Option<PackFile> {
+pub fn load_builtin_pack(id: &str) -> Option<Result<PackFile, String>> {
     BUILTIN_PACK_SOURCES
         .iter()
         .find(|(pid, _)| *pid == id)
         .map(|(pid, src)| {
-            toml::from_str(src).unwrap_or_else(|e| panic!("invalid embedded pack {pid}: {e}"))
+            toml::from_str(src).map_err(|e| format!("invalid embedded pack {pid}: {e}"))
         })
 }
 
 /// Load all built-in packs for validation or listing.
-pub fn all_builtin_packs() -> Vec<PackFile> {
+pub fn all_builtin_packs() -> Result<Vec<PackFile>, String> {
     BUILTIN_PACK_SOURCES
         .iter()
         .map(|(pid, src)| {
-            toml::from_str(src).unwrap_or_else(|e| panic!("invalid embedded pack {pid}: {e}"))
+            toml::from_str(src).map_err(|e| format!("invalid embedded pack {pid}: {e}"))
         })
         .collect()
 }

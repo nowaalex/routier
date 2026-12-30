@@ -488,7 +488,6 @@ fn apply_tool_patch(
         return;
     }
 
-    let is_new = !cat.tools.contains_key(id);
     let existing_builtin = cat.tools.get(id).is_some_and(|t| t.defined_in_builtin);
 
     let can_edit_detection = match trust {
@@ -497,7 +496,7 @@ fn apply_tool_patch(
         LayerTrust::RepoUntrusted => false,
     };
 
-    if is_new {
+    let Some(tool) = cat.tools.get_mut(id) else {
         let bins = patch.bin.clone().unwrap_or_else(|| vec![id.to_owned()]);
         let group = patch.group.unwrap_or("other").to_owned();
         let tool = ResolvedTool {
@@ -522,9 +521,7 @@ fn apply_tool_patch(
         };
         cat.tools.insert(id.to_owned(), tool);
         return;
-    }
-
-    let tool = cat.tools.get_mut(id).expect("checked exists");
+    };
     if let Some(g) = patch.group {
         tool.group = g.to_owned();
         tool.provenance.push(ProvenanceRecord {

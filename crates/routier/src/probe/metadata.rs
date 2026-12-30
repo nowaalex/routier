@@ -8,7 +8,7 @@ use crate::config::home_dir;
 ///
 /// Covers the vast majority of installed dev tools without spawning subprocesses:
 /// - Cargo (`~/.cargo/.crates2.json`)
-/// - Arch Linux Pacman (`/var/lib/pacman/local/*/desc`)
+/// - Arch Linux Pacman (`/var/lib/pacman/local`)
 /// - Debian/Ubuntu dpkg (`/var/lib/dpkg/status`)
 /// - Homebrew Cellar (`/opt/homebrew/Cellar`, `/usr/local/Cellar`)
 /// - Windows Scoop (`~/scoop/apps/*/current/manifest.json`)
@@ -58,24 +58,7 @@ impl MetadataVersions {
         let Ok(raw) = fs::read_to_string(path) else {
             return;
         };
-        let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw) else {
-            return;
-        };
-        let Some(installs) = json.get("installs").and_then(|v| v.as_object()) else {
-            return;
-        };
-        for (pkg_key, meta) in installs {
-            // pkg_key format: "ripgrep 14.1.1 (registry+...)"
-            let mut parts = pkg_key.split_whitespace();
-            let _name = parts.next();
-            let Some(ver) = parts.next() else { continue };
-            if let Some(bins) = meta.get("bins").and_then(|v| v.as_array()) {
-                for b in bins.iter().filter_map(|v| v.as_str()) {
-                    let clean = b.strip_suffix(".exe").unwrap_or(b);
-                    self.cargo_bins.insert(clean.to_owned(), ver.to_owned());
-                }
-            }
-        }
+        self.cargo_bins.extend(parse_cargo_crates2(&raw));
     }
 
     #[cfg(target_os = "linux")]
@@ -87,7 +70,6 @@ impl MetadataVersions {
         for entry in entries.flatten() {
             let name = entry.file_name();
             let Some(s) = name.to_str() else { continue };
-            // Arch dir format: "<pkg>-<ver>-<rel>" (e.g. "ripgrep-14.1.1-1")
             if let Some((pkg, ver)) = parse_pacman_dirname(s) {
                 self.packages.insert(pkg.to_owned(), ver);
             }
@@ -99,28 +81,8 @@ impl MetadataVersions {
         let Ok(raw) = fs::read_to_string("/var/lib/dpkg/status") else {
             return;
         };
-        let mut pkg: Option<&str> = None;
-        let mut installed = false;
-        let mut ver: Option<&str> = None;
-
-        for line in raw.lines() {
-            if line.is_empty() {
-                if installed && let (Some(p), Some(v)) = (pkg, ver) {
-                    let clean = strip_distro_epoch_and_rel(v);
-                    self.packages.entry(p.to_owned()).or_insert(clean);
-                }
-                pkg = None;
-                installed = false;
-                ver = None;
-                continue;
-            }
-            if let Some(p) = line.strip_prefix("Package: ") {
-                pkg = Some(p.trim());
-            } else if let Some(st) = line.strip_prefix("Status: ") {
-                installed = st.contains("install ok installed");
-            } else if let Some(v) = line.strip_prefix("Version: ") {
-                ver = Some(v.trim());
-            }
+        for (pkg, ver) in parse_dpkg_status(&raw) {
+            self.packages.entry(pkg).or_insert(ver);
         }
     }
 
@@ -143,7 +105,7 @@ impl MetadataVersions {
                     .collect();
                 names.sort();
                 if let Some(latest) = names.pop() {
-                    let clean = latest.split('_').next().unwrap_or(&latest).to_owned();
+                    let clean = clean_homebrew_version(&latest);
                     self.packages.entry(pkg_name).or_insert(clean);
                 }
             }
@@ -164,31 +126,102 @@ impl MetadataVersions {
             let Ok(raw) = fs::read_to_string(manifest) else {
                 continue;
             };
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&raw)
-                && let Some(v) = json.get("version").and_then(|v| v.as_str())
-            {
-                self.packages
-                    .entry(app_name)
-                    .or_insert_with(|| v.to_owned());
+            if let Some(v) = parse_scoop_manifest(&raw) {
+                self.packages.entry(app_name).or_insert(v);
             }
         }
     }
 }
 
-#[cfg(target_os = "linux")]
-fn parse_pacman_dirname(dirname: &str) -> Option<(&str, String)> {
-    // Strip "-<rel>" then "-<ver>"
+/// Parse `~/.cargo/.crates2.json` into `(bin_name -> version)` pairs.
+pub fn parse_cargo_crates2(raw: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let Ok(json) = serde_json::from_str::<serde_json::Value>(raw) else {
+        return out;
+    };
+    let Some(installs) = json.get("installs").and_then(|v| v.as_object()) else {
+        return out;
+    };
+    for (pkg_key, meta) in installs {
+        let mut parts = pkg_key.split_whitespace();
+        let _name = parts.next();
+        let Some(ver) = parts.next() else { continue };
+        if let Some(bins) = meta.get("bins").and_then(|v| v.as_array()) {
+            for b in bins.iter().filter_map(|v| v.as_str()) {
+                let clean = b.strip_suffix(".exe").unwrap_or(b);
+                if !clean.is_empty() {
+                    out.insert(clean.to_owned(), ver.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse an Arch Linux `/var/lib/pacman/local/<pkg>-<ver>-<rel>` directory name.
+pub fn parse_pacman_dirname(dirname: &str) -> Option<(&str, String)> {
     let without_rel = dirname.rsplit_once('-')?.0;
     let (pkg, raw_ver) = without_rel.rsplit_once('-')?;
     if pkg.is_empty() || raw_ver.is_empty() {
         return None;
     }
     let clean = strip_distro_epoch_and_rel(raw_ver);
-    Some((pkg, clean))
+    (!clean.is_empty()).then_some((pkg, clean))
 }
 
-#[cfg(target_os = "linux")]
-fn strip_distro_epoch_and_rel(raw: &str) -> String {
+/// Parse Debian/Ubuntu `/var/lib/dpkg/status` stanzas into `(package -> version)` pairs.
+pub fn parse_dpkg_status(raw: &str) -> HashMap<String, String> {
+    let mut out = HashMap::new();
+    let mut pkg: Option<&str> = None;
+    let mut installed = false;
+    let mut ver: Option<&str> = None;
+
+    let flush = |pkg: &mut Option<&str>,
+                 installed: &mut bool,
+                 ver: &mut Option<&str>,
+                 out: &mut HashMap<String, String>| {
+        if *installed && let (Some(p), Some(v)) = (*pkg, *ver) {
+            let clean = strip_distro_epoch_and_rel(v);
+            if !p.is_empty() && !clean.is_empty() {
+                out.entry(p.to_owned()).or_insert(clean);
+            }
+        }
+        *pkg = None;
+        *installed = false;
+        *ver = None;
+    };
+
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            flush(&mut pkg, &mut installed, &mut ver, &mut out);
+            continue;
+        }
+        if let Some(p) = line.strip_prefix("Package: ") {
+            pkg = Some(p.trim());
+        } else if let Some(st) = line.strip_prefix("Status: ") {
+            installed = st.contains("install ok installed");
+        } else if let Some(v) = line.strip_prefix("Version: ") {
+            ver = Some(v.trim());
+        }
+    }
+    flush(&mut pkg, &mut installed, &mut ver, &mut out);
+    out
+}
+
+/// Parse a Windows Scoop `manifest.json` file for its `"version"` field.
+pub fn parse_scoop_manifest(raw: &str) -> Option<String> {
+    let json = serde_json::from_str::<serde_json::Value>(raw).ok()?;
+    let ver = json.get("version")?.as_str()?.trim();
+    (!ver.is_empty()).then(|| ver.to_owned())
+}
+
+/// Strip Homebrew revision suffixes (e.g. `14.1.1_2` -> `14.1.1`).
+pub fn clean_homebrew_version(dirname: &str) -> String {
+    dirname.split('_').next().unwrap_or(dirname).to_owned()
+}
+
+/// Strip distro epoch (`1:`), Debian/RPM release (`-1ubuntu1`), and `+dfsg` build metadata.
+pub fn strip_distro_epoch_and_rel(raw: &str) -> String {
     let no_epoch = raw.split_once(':').map_or(raw, |(_, rest)| rest);
     let no_rel = no_epoch.split_once('-').map_or(no_epoch, |(v, _)| v);
     no_rel.split_once('+').map_or(no_rel, |(v, _)| v).to_owned()
