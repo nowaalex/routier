@@ -1,0 +1,33 @@
+#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/pack.schema.json
+schema = 1
+
+[pack]
+id = "std/web"
+version = "0.1.0"
+description = "JavaScript/TypeScript runtimes, package managers, linters, and dead-code analyzers"
+requires = ["std/base"]
+
+[groups]
+web = { title = "Web / JS", rank = 35 }
+
+[tools]
+node   = { in = "core", probe = "builtin:node", core = true }
+pnpm   = { in = "core", probe = "builtin:pnpm", core = true }
+bun    = { in = "web", probe = "builtin:bun" }
+deno   = { in = "web", probe = "builtin:deno" }
+npm    = { in = "web" }
+knip   = { in = "search-lint" }
+biome  = { in = "search-lint" }
+oxlint = { in = "search-lint" }
+tsc    = { in = "web" }
+
+[intents.web]
+title = "JS/TS runtime, package management, dead-code analysis, and fast linting"
+aka   = ["js", "ts", "node", "frontend"]
+
+[intents.web.pick]
+pnpm   = { for = "strict fast workspace package manager", run = ["pnpm install --frozen-lockfile"] }
+bun    = { for = "fast all-in-one JS/TS runtime and runner", run = ["bun test"] }
+knip   = { for = "unused TS/JS files, exports, and dependencies", run = ["knip"] }
+biome  = { for = "fast TS/JS/JSON formatter and linter", run = ["biome check ."] }
+oxlint = { for = "ultra-fast JS/TS linter", run = ["oxlint"] }

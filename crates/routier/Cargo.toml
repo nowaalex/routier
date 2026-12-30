@@ -1,0 +1,42 @@
+[package]
+name = "routier"
+description = "Live hardware, toolchain, and multi-host capability registry for coding agents"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = ["schema"]
+schema = ["routier-core/schema", "dep:schemars"]
+
+[dependencies]
+clap.workspace = true
+clap_complete.workspace = true
+etcetera.workspace = true
+indexmap.workspace = true
+process-wrap.workspace = true
+routier-core = { path = "../routier-core" }
+schemars = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+starship-battery.workspace = true
+sysinfo.workspace = true
+tempfile.workspace = true
+thiserror.workspace = true
+toml.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+dunce.workspace = true
+
+[dev-dependencies]
+assert_cmd.workspace = true
+insta.workspace = true
+predicates.workspace = true
+
+[lints]
+workspace = true

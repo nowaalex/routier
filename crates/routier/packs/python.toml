@@ -1,0 +1,30 @@
+#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/pack.schema.json
+schema = 1
+
+[pack]
+id = "std/python"
+version = "0.1.0"
+description = "Python runtimes, uv environment manager, Ruff linter/formatter, and type checkers"
+requires = ["std/base"]
+
+[groups]
+python = { title = "Python", rank = 36 }
+
+[tools]
+python3 = { in = "core", bin = ["python3", "python"], aka = ["python"], probe = "builtin:python3", core = true }
+uv      = { in = "python", probe = "builtin:uv" }
+ruff    = { in = "search-lint", probe = "builtin:ruff" }
+pytest  = { in = "python" }
+mypy    = { in = "python" }
+pyright = { in = "python" }
+
+[intents.python]
+title = "Python environments, fast linting/formatting, testing, and static type checking"
+aka   = ["py", "uv", "ruff"]
+
+[intents.python.pick]
+uv      = { for = "fast Python package/venv/project manager", run = ["uv run pytest"] }
+ruff    = { for = "fast Python linter and formatter", run = ["ruff check . && ruff format --check ."] }
+pytest  = { for = "Python test runner", run = ["pytest"] }
+pyright = { for = "fast static type checking", run = ["pyright"] }
+mypy    = { for = "static type checking", run = ["mypy ."] }

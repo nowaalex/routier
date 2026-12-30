@@ -1,0 +1,62 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RpcRequest",
+  "description": "Request sent over stdin to `ssh -T ... HOST routier _rpc`.",
+  "type": "object",
+  "properties": {
+    "env_vars": {
+      "description": "Environment variable names requested by local user's `doctor` rules.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "fresh": {
+      "type": "boolean",
+      "default": false
+    },
+    "id": {
+      "type": "string"
+    },
+    "op": {
+      "$ref": "#/$defs/RpcOp"
+    },
+    "protocol": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "sysctls": {
+      "description": "Sysctl keys to read on the remote host (e.g. for `doctor`).",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "tools": {
+      "description": "Tool IDs or binary names to check for `op = \"has\"`.",
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    }
+  },
+  "required": [
+    "protocol",
+    "id",
+    "op"
+  ],
+  "$defs": {
+    "RpcOp": {
+      "description": "Supported read-only RPC operations.",
+      "type": "string",
+      "enum": [
+        "facts",
+        "has"
+      ]
+    }
+  }
+}

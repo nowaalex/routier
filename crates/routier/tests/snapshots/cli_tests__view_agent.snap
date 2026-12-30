@@ -1,0 +1,12 @@
+---
+source: crates/routier/tests/cli_tests.rs
+expression: agent_out
+---
+host:   devbox (dev) | 16t Example 16-Core CPU (x86_64-v3) | 32.0G (24.5G free) | AC | load 0.42
+gpu:    Example GPU (8.0G)
+core:   git=2.49.0 | rustc=1.95.0 | cargo-nextest=0.9.150 | cargo
+vcs     git
+test    cargo-nextest
+search  rg, fd
+bench   hyperfine
+more:   `routier for <build|search|remote|test|rust|web|python|go|profile|bench|debug|desktop>` | `routier ls` | `routier has <tool>` | `routier hosts` | `routier doctor`

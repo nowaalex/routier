@@ -1,0 +1,93 @@
+#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/pack.schema.json
+schema = 1
+
+[pack]
+id = "std/rust"
+version = "0.1.0"
+description = "Rust toolchains, fast linkers, testing, fuzzing, Miri, asm/bloat analysis, and dependency hygiene"
+requires = ["std/base"]
+
+[groups]
+test          = { title = "Test", rank = 25 }
+rust          = { title = "Rust", rank = 30 }
+rust-build    = { in = "rust", title = "Cross & WASM", rank = 31 }
+rust-analysis = { in = "rust", title = "Asm, Bloat & IR", rank = 32 }
+rust-deps     = { in = "rust", title = "Deps & Semver", rank = 33 }
+
+[tools]
+rustc                = { in = "core", probe = "builtin:rustc", core = true }
+cargo                = { in = "core", probe = "builtin:cargo" }
+mold                 = { in = "core", probe = "builtin:mold", core = true, when = { os = ["linux"] } }
+ld-lld               = { in = "core", bin = ["ld.lld", "lld-link"], aka = ["ld.lld", "lld"], probe = "builtin:ld-lld", core = true }
+cargo-nextest        = { in = "test", probe = "builtin:cargo-nextest", core = true }
+cargo-zigbuild       = { in = "rust-build" }
+wasm-bindgen         = { in = "rust-build", aka = ["wasm-bindgen-cli"] }
+wasm-pack            = { in = "rust-build", probe = "builtin:wasm-pack", core = true }
+wasm-opt             = { in = "rust-build" }
+bindgen              = { in = "rust-build", aka = ["bindgen-cli"] }
+cargo-fuzz           = { in = "test", probe = "builtin:cargo-fuzz" }
+miri                 = { in = "test" }
+cargo-mutants        = { in = "test" }
+cargo-insta          = { in = "test" }
+cargo-llvm-cov       = { in = "test" }
+cargo-hack           = { in = "test" }
+rust-analyzer        = { in = "rust-analysis", probe = "builtin:rust-analyzer" }
+cargo-asm            = { in = "rust-analysis", aka = ["cargo-show-asm"] }
+cargo-bloat          = { in = "rust-analysis" }
+cargo-llvm-lines     = { in = "rust-analysis" }
+cargo-expand         = { in = "rust-analysis" }
+cargo-modules        = { in = "rust-analysis" }
+cargo-remark         = { in = "rust-analysis" }
+llvm-mca             = { in = "rust-analysis" }
+pahole               = { in = "rust-analysis", when = { os = ["linux"] } }
+cargo-deny           = { in = "rust-deps" }
+cargo-audit          = { in = "rust-deps" }
+cargo-machete        = { in = "rust-deps" }
+cargo-shear          = { in = "rust-deps" }
+cargo-udeps          = { in = "rust-deps" }
+cargo-semver-checks  = { in = "rust-deps" }
+cargo-public-api     = { in = "rust-deps" }
+cargo-add            = { in = "rust-deps" }
+cargo-upgrade        = { in = "rust-deps", aka = ["cargo-edit"] }
+cargo-install-update = { in = "rust-deps", aka = ["cargo-update"] }
+
+[intents.build.pick]
+cargo          = { for = "Rust workspace build", run = ["cargo build --workspace"], when = { repo = ["Cargo.toml"] } }
+mold           = { for = "ultra-fast ELF linker on Linux", run = ["RUSTFLAGS='-C link-arg=-fuse-ld=mold' cargo build"], when = { os = ["linux"] } }
+cargo-zigbuild = { for = "cross-compile Linux/glibc targets without sysroot setup", run = ["cargo zigbuild --target <triple>"] }
+wasm-pack      = { for = "Rust-to-WASM JS packaging", run = ["wasm-pack build"] }
+
+[intents.test]
+title = "Parallel tests, fuzzing, Miri UB checks, coverage, snapshots, feature-matrix, and mutation testing"
+aka   = ["coverage", "fuzz", "miri"]
+
+[intents.test.pick]
+cargo-nextest  = { for = "default fast parallel Rust test runner", run = ["cargo nextest run --workspace"] }
+cargo-fuzz     = { for = "libFuzzer fuzzing for parsers/protocols (nightly)", run = ["cargo +nightly fuzz run <target>"] }
+miri           = { for = "Rust UB & unsafe interpreter", run = ["cargo +nightly miri test"] }
+cargo-llvm-cov = { for = "source-based Rust test coverage", run = ["cargo llvm-cov nextest --workspace"] }
+cargo-insta    = { for = "snapshot test review and updates", run = ["cargo insta review"] }
+cargo-hack     = { for = "check feature-flag combinations", run = ["cargo hack check --feature-powerset"] }
+cargo-mutants  = { for = "diff-scoped mutation testing", run = ["cargo mutants --in-diff <diff>"] }
+
+[intents.test.notes.prefer-nextest]
+text = "Prefer `cargo nextest run` over `cargo test` when available."
+
+[intents.rust]
+title = "LSP, asm, pipeline/layout, bloat, LLVM IR/remarks, modules, macros, deps, and semver/API checks"
+aka   = ["cargo", "asm", "bloat", "deps"]
+
+[intents.rust.pick]
+cargo-shear         = { for = "fast unused Cargo dependency detection", run = ["cargo shear"] }
+cargo-machete       = { for = "fast heuristic unused Cargo deps check", run = ["cargo machete"] }
+cargo-asm           = { for = "inspect generated assembly for a symbol", run = ["cargo asm -p <crate> <symbol>"] }
+cargo-bloat         = { for = "binary size breakdown by crate/function", run = ["cargo bloat --release --crates"] }
+cargo-llvm-lines    = { for = "monomorphization compile-time bloat", run = ["cargo llvm-lines -p <crate>"] }
+cargo-modules       = { for = "crate module graph visualization", run = ["cargo modules structure --package <crate>"] }
+cargo-expand        = { for = "proc-macro & declarative macro expansion", run = ["cargo expand -p <crate>"] }
+cargo-deny          = { for = "license, ban, and advisory policy checks", run = ["cargo deny check"] }
+cargo-audit         = { for = "RustSec CVE audit", run = ["cargo audit"] }
+cargo-semver-checks = { for = "public API semver compatibility check", run = ["cargo semver-checks"] }
+
+[intents.rust.notes.unused-deps]
+text = "Try `cargo shear` or `cargo machete` before slower nightly `cargo udeps`."

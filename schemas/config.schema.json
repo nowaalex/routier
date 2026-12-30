@@ -1,0 +1,1182 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "UserConfig",
+  "description": "User-level configuration (`~/.config/routier/config.toml`).",
+  "type": "object",
+  "properties": {
+    "default_view": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/EntityId"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null
+    },
+    "doctor": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]*$": {
+          "$ref": "#/$defs/DoctorRule"
+        }
+      }
+    },
+    "extra_bin_dirs": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "type": "string"
+      }
+    },
+    "fleet": {
+      "$ref": "#/$defs/FleetConfig",
+      "default": {
+        "hosts": [],
+        "hub": null
+      }
+    },
+    "groups": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]*$": {
+          "$ref": "#/$defs/GroupSpec"
+        }
+      }
+    },
+    "hosts": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[A-Za-z0-9][A-Za-z0-9._-]*$": {
+          "$ref": "#/$defs/HostConfig"
+        }
+      }
+    },
+    "ignore_extra": {
+      "type": "array",
+      "default": [],
+      "items": {
+        "$ref": "#/$defs/BinName"
+      }
+    },
+    "intents": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]*$": {
+          "$ref": "#/$defs/IntentSpec"
+        }
+      }
+    },
+    "packs": {
+      "type": [
+        "array",
+        "null"
+      ],
+      "default": null,
+      "items": {
+        "type": "string"
+      }
+    },
+    "probes": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]*$": {
+          "$ref": "#/$defs/CustomProbeSpec"
+        }
+      }
+    },
+    "schema": {
+      "$ref": "#/$defs/SchemaV1",
+      "default": 1
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]*$": {
+          "$ref": "#/$defs/UserToolSpec"
+        }
+      }
+    },
+    "views": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]*$": {
+          "$ref": "#/$defs/ViewSpec"
+        }
+      }
+    }
+  },
+  "additionalProperties": false,
+  "$defs": {
+    "ArchKind": {
+      "description": "Supported CPU architectures for closed-vocabulary predicates.",
+      "type": "string",
+      "enum": [
+        "x86_64",
+        "aarch64",
+        "arm",
+        "x86",
+        "riscv64"
+      ]
+    },
+    "BinName": {
+      "description": "Executable filename without path separators or shell metacharacters.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$"
+    },
+    "BuiltinProbeId": {
+      "description": "Closed enum of every audited built-in version & identity probe recipe.\n\nUsing a closed enum ensures shareable packs can never reference unreviewed\ncommands and gives editors exact dropdown completion via JSON Schema.",
+      "type": "string",
+      "enum": [
+        "builtin:rustc",
+        "builtin:cargo",
+        "builtin:cargo-nextest",
+        "builtin:just",
+        "builtin:node",
+        "builtin:pnpm",
+        "builtin:bun",
+        "builtin:deno",
+        "builtin:clang",
+        "builtin:gcc",
+        "builtin:mold",
+        "builtin:ld-lld",
+        "builtin:python3",
+        "builtin:uv",
+        "builtin:ruff",
+        "builtin:zig",
+        "builtin:go",
+        "builtin:git",
+        "builtin:docker",
+        "builtin:podman",
+        "builtin:wasm-pack",
+        "builtin:rust-analyzer",
+        "builtin:cargo-fuzz",
+        "builtin:rg",
+        "builtin:fd",
+        "builtin:ast-grep",
+        "builtin:yq"
+      ]
+    },
+    "CustomProbeSpec": {
+      "description": "Trusted local custom probe definition (user config only).\n\nInternally tagged by `kind` so every probe variant accepts only its own exact fields.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "cmd": {
+              "type": "array",
+              "items": {
+                "type": "string"
+              }
+            },
+            "default": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "kind": {
+              "type": "string",
+              "const": "command"
+            },
+            "rules": {
+              "type": "array",
+              "default": [],
+              "items": {
+                "$ref": "#/$defs/ProbeMatchRule"
+              }
+            },
+            "show_in_summary": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": null
+            },
+            "timeout_ms": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "default": null,
+              "minimum": 0
+            },
+            "ttl_secs": {
+              "type": [
+                "integer",
+                "null"
+              ],
+              "format": "uint64",
+              "default": null,
+              "minimum": 0
+            },
+            "when": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WhenPredicate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "cmd"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "file_access"
+            },
+            "path": {
+              "type": "string"
+            },
+            "show_in_summary": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": null
+            },
+            "when": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WhenPredicate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "file_hash"
+            },
+            "path": {
+              "type": "string"
+            },
+            "show_in_summary": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": null
+            },
+            "when": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WhenPredicate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "path"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "env"
+            },
+            "show_in_summary": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": null
+            },
+            "var": {
+              "type": "string"
+            },
+            "when": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WhenPredicate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "var"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "kind": {
+              "type": "string",
+              "const": "sysctl"
+            },
+            "show_in_summary": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": null
+            },
+            "when": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WhenPredicate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "key"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "default": {
+              "type": [
+                "string",
+                "null"
+              ],
+              "default": null
+            },
+            "kind": {
+              "type": "string",
+              "const": "dir_glob_latest"
+            },
+            "path": {
+              "type": "string"
+            },
+            "prefix": {
+              "type": "string"
+            },
+            "show_in_summary": {
+              "type": [
+                "boolean",
+                "null"
+              ],
+              "default": null
+            },
+            "when": {
+              "anyOf": [
+                {
+                  "$ref": "#/$defs/WhenPredicate"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "default": null
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "path",
+            "prefix"
+          ]
+        }
+      ]
+    },
+    "DoctorAssert": {
+      "description": "Discriminated assertion operator for a doctor rule.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "same-fleet"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "eq"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "min"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "max"
+            },
+            "value": {
+              "type": "string"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "present"
+            },
+            "value": {
+              "type": "boolean"
+            }
+          },
+          "additionalProperties": false,
+          "required": [
+            "kind",
+            "value"
+          ]
+        }
+      ]
+    },
+    "DoctorRule": {
+      "description": "Declarative doctor rule: one typed `FactKey`, one required discriminated `DoctorAssert`.",
+      "type": "object",
+      "properties": {
+        "assert": {
+          "$ref": "#/$defs/DoctorAssert"
+        },
+        "fact": {
+          "$ref": "#/$defs/FactKey"
+        },
+        "fix": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "scope": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/DoctorScope"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "severity": {
+          "$ref": "#/$defs/DoctorSeverity",
+          "default": "error"
+        },
+        "when": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WhenPredicate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "fact",
+        "assert"
+      ]
+    },
+    "DoctorScope": {
+      "description": "Host cohort selector for doctor rules.",
+      "type": "object",
+      "properties": {
+        "exclude_hosts": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HostId"
+          }
+        },
+        "hosts": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HostId"
+          }
+        },
+        "tags": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "DoctorSeverity": {
+      "description": "Finding severity level in `routier doctor`.",
+      "type": "string",
+      "enum": [
+        "error",
+        "warn"
+      ]
+    },
+    "EntityId": {
+      "description": "Lowercase stable identifier for a group, tool, intent, view, note, probe, or rule.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "FactKey": {
+      "description": "Typed doctor fact key (`tool.<id>.version`, `tool.<id>.present`, `probe.<id>`, `sysctl.<key>`, `env.<VAR>`, `hw.<os|arch|threads|mem_gib>`).",
+      "type": "string",
+      "pattern": "^(?:tool\\.[a-z0-9][a-z0-9._-]*\\.(?:version|present)|probe\\.[a-z0-9][a-z0-9._-]*|sysctl\\.[a-z0-9_]+(?:\\.[a-z0-9_-]+)*|env\\.[A-Za-z_][A-Za-z0-9_]*|hw\\.(?:os|arch|threads|mem_gib))$"
+    },
+    "FleetConfig": {
+      "description": "Fleet-level metadata in user config.",
+      "type": "object",
+      "properties": {
+        "hosts": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/HostId"
+          }
+        },
+        "hub": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/HostId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "GroupSpec": {
+      "description": "Group metadata or patch with optional parent pointer (`in`) and display `rank`.",
+      "type": "object",
+      "properties": {
+        "in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EntityId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rank": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "HostConfig": {
+      "description": "Host entry in user config.",
+      "type": "object",
+      "properties": {
+        "avoid": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "bin": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "probes": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {},
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9._-]*$": {
+              "type": "string"
+            }
+          }
+        },
+        "role": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "ssh": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "tags": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "unique": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "HostId": {
+      "description": "Host identifier (cannot begin with `-` or contain whitespace).",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*$"
+    },
+    "IntentSpec": {
+      "description": "Workflow intent: title, aliases, tool-keyed picks, and keyed notes/caveats.",
+      "type": "object",
+      "properties": {
+        "aka": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "notes": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {},
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9._-]*$": {
+              "$ref": "#/$defs/NoteSpec"
+            }
+          }
+        },
+        "pick": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {},
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9._-]*$": {
+              "$ref": "#/$defs/PickSpec"
+            }
+          }
+        },
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "NoteSpec": {
+      "description": "Keyed note/caveat inside an intent.",
+      "type": "object",
+      "properties": {
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "OsKind": {
+      "description": "Supported operating systems for closed-vocabulary predicates.",
+      "type": "string",
+      "enum": [
+        "linux",
+        "macos",
+        "windows"
+      ]
+    },
+    "OsToolLocator": {
+      "description": "Executable names or well-known installation paths for a specific OS.",
+      "type": "object",
+      "properties": {
+        "bin": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/BinName"
+          }
+        },
+        "path": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "OsToolOverrides": {
+      "description": "Per-OS executable/path overrides for a tool.",
+      "type": "object",
+      "properties": {
+        "linux": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OsToolLocator"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "macos": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OsToolLocator"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "windows": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OsToolLocator"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "PickSpec": {
+      "description": "Tool recommendation inside an intent.",
+      "type": "object",
+      "properties": {
+        "for": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "run": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "when": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WhenPredicate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "ProbeMatchRule": {
+      "description": "Output matching rule for `command` custom probes.",
+      "type": "object",
+      "properties": {
+        "and_contains": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "contains": {
+          "type": "string"
+        },
+        "value": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "contains",
+        "value"
+      ]
+    },
+    "RendererKind": {
+      "description": "Built-in output renderer style.",
+      "type": "string",
+      "enum": [
+        "agent",
+        "tree",
+        "minimal"
+      ]
+    },
+    "SchemaV1": {
+      "description": "Routier schema version (must be 1).",
+      "type": "integer",
+      "const": 1
+    },
+    "UserToolSpec": {
+      "description": "Trusted user-config tool specification: extends `PackToolSpec` with an explicit\n`version_cmd` argument vector (e.g. `version_cmd = [\"--version\"]`) for local tools.",
+      "type": "object",
+      "properties": {
+        "aka": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "bin": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/BinName"
+          }
+        },
+        "core": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EntityId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "os": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OsToolOverrides"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "probe": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuiltinProbeId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "version_cmd": {
+          "description": "Explicit version probe arguments for trusted local tools (e.g. `[\"--version\"]`).",
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "when": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WhenPredicate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "ViewSpec": {
+      "description": "Declarative render view (\"skin\") over built-in renderers.",
+      "type": "object",
+      "properties": {
+        "budget_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "max_tools_per_group": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "order": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "renderer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RendererKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "roots": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "WhenPredicate": {
+      "description": "Closed-vocabulary predicate evaluated after probing.\nKeys are logical-AND combined; values inside each list are logical-OR combined.",
+      "type": "object",
+      "properties": {
+        "arch": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/ArchKind"
+          }
+        },
+        "has": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "has_any": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "os": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/OsKind"
+          }
+        },
+        "repo": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "wsl": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

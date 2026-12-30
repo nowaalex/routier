@@ -1,0 +1,110 @@
+#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/pack.schema.json
+schema = 1
+
+[pack]
+id = "std/base"
+version = "0.1.0"
+description = "Core build tools, VCS, search, data querying, linting, and containers"
+
+[groups]
+core        = { title = "Core", rank = 10 }
+vcs         = { title = "VCS", rank = 15 }
+build       = { title = "Build", rank = 20 }
+search      = { title = "Search", rank = 40 }
+search-text = { in = "search", title = "Text & Files", rank = 41 }
+search-ast  = { in = "search", title = "AST & Diff", rank = 42 }
+search-data = { in = "search", title = "Data & Config", rank = 43 }
+search-lint = { in = "search", title = "Lint & Watch", rank = 44 }
+containers  = { title = "Containers & Net", rank = 80 }
+special     = { title = "System", rank = 90 }
+
+[tools]
+just          = { in = "core", probe = "builtin:just", core = true }
+clang         = { in = "core", probe = "builtin:clang", core = true }
+gcc           = { in = "core", probe = "builtin:gcc" }
+zig           = { in = "core", probe = "builtin:zig", core = true }
+cmake         = { in = "build" }
+ninja         = { in = "build" }
+git           = { in = "vcs", probe = "builtin:git", core = true }
+gh            = { in = "vcs" }
+rg            = { in = "search-text", aka = ["ripgrep"], probe = "builtin:rg" }
+fd            = { in = "search-text", bin = ["fd", "fdfind"], aka = ["fd-find"], probe = "builtin:fd" }
+ast-grep      = { in = "search-ast", bin = ["ast-grep", "sg"], aka = ["sg"], probe = "builtin:ast-grep" }
+difft         = { in = "search-ast", aka = ["difftastic"] }
+similarity-rs = { in = "search-ast" }
+similarity-ts = { in = "search-ast" }
+jscpd         = { in = "search-ast" }
+tokei         = { in = "search-text" }
+jq            = { in = "search-data" }
+yq            = { in = "search-data", probe = "builtin:yq" }
+taplo         = { in = "search-data", aka = ["taplo-cli"] }
+duckdb        = { in = "search-data" }
+sqlite3       = { in = "search-data" }
+lychee        = { in = "search-lint" }
+typos         = { in = "search-lint" }
+shellcheck    = { in = "search-lint" }
+shfmt         = { in = "search-lint" }
+watchexec     = { in = "search-lint" }
+docker        = { in = "containers", probe = "builtin:docker", core = true }
+podman        = { in = "containers", probe = "builtin:podman" }
+tailscale     = { in = "containers" }
+ssh           = { in = "containers" }
+direnv        = { in = "special" }
+sccache       = { in = "special" }
+adb           = { in = "special" }
+btrfs         = { in = "special", when = { os = ["linux"] } }
+zstd          = { in = "special" }
+
+[intents.build]
+title = "Fast native, task-runner, and cross builds"
+aka   = ["compile", "make"]
+
+[intents.build.pick]
+just  = { for = "repo task runner", run = ["just --list"], when = { repo = ["justfile", "Justfile", ".justfile"] } }
+ninja = { for = "fast low-level C/C++ build backend", run = ["cmake -G Ninja -B build && ninja -C build"], when = { repo = ["CMakeLists.txt"] } }
+zig   = { for = "Zig compiler and drop-in C/C++ cross toolchain", run = ["zig build"] }
+
+[intents.search]
+title = "Text, AST-structural, AST-diff, duplicate-code, data query, link, typo, and lint checks"
+aka   = ["find", "grep", "lint", "ast"]
+
+[intents.search.pick]
+ast-grep      = { for = "structural AST search/refactor across Rust/TS/JS/Python/Go", run = ["ast-grep -p '<pattern>' -l <lang> <path>"] }
+rg            = { for = "fast regex text search respecting ignore files", run = ["rg '<pattern>' <path>"] }
+fd            = { for = "fast file-name search respecting ignore files", run = ["fd '<pattern>'"] }
+difft         = { for = "syntax-aware structural diffs", run = ["difft <a> <b>"] }
+similarity-rs = { for = "AST-aware duplicate Rust function detection", run = ["similarity-rs <path>"] }
+similarity-ts = { for = "AST-aware duplicate TS/JS function detection", run = ["similarity-ts <path>"] }
+jscpd         = { for = "token copy-paste detection across any language", run = ["jscpd <path>"] }
+duckdb        = { for = "SQL queries over CSV/JSON/Parquet outputs", run = ["duckdb -c \"SELECT * FROM '<file>' LIMIT 20\""] }
+jq            = { for = "JSON querying and transformation", run = ["jq '<expr>' <file>"] }
+taplo         = { for = "TOML formatting and linting", run = ["taplo check"] }
+lychee        = { for = "broken link checking in docs", run = ["lychee <docs>"] }
+typos         = { for = "source code spellchecker", run = ["typos"] }
+watchexec     = { for = "re-run commands on file changes", run = ["watchexec -e rs -- <cmd>"] }
+
+[intents.search.notes.prefer-ast]
+text = "Prefer ast-grep over fragile regexes for structural refactors and code queries."
+
+[intents.remote]
+title = "Inspecting hosts and checking cross-host readiness"
+aka   = ["fleet", "hosts", "ssh"]
+
+[intents.remote.pick]
+ssh       = { for = "remote execution and host inventory", run = ["routier hosts && routier doctor"] }
+tailscale = { for = "mesh peer discovery and reachability", run = ["tailscale status"] }
+
+[views.agent]
+renderer = "agent"
+budget_bytes = 2048
+max_tools_per_group = 24
+
+[views.tree]
+renderer = "tree"
+budget_bytes = 16384
+max_tools_per_group = 64
+
+[views.minimal]
+renderer = "minimal"
+budget_bytes = 900
+max_tools_per_group = 8

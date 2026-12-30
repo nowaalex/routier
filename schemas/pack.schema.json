@@ -1,0 +1,587 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PackFile",
+  "description": "Shareable pack file (`packs/*.toml` or community pack).\n\nPacks are strictly declarative and strictly typed:\n- Zero `untagged` unions, zero `flatten` tricks, `deny_unknown_fields` everywhere.\n- Cannot define SSH hosts, custom probes, or arbitrary `version_cmd` executions.",
+  "type": "object",
+  "properties": {
+    "groups": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]*$": {
+          "$ref": "#/$defs/GroupSpec"
+        }
+      }
+    },
+    "intents": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]*$": {
+          "$ref": "#/$defs/IntentSpec"
+        }
+      }
+    },
+    "pack": {
+      "$ref": "#/$defs/PackMeta"
+    },
+    "schema": {
+      "$ref": "#/$defs/SchemaV1"
+    },
+    "tools": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]*$": {
+          "$ref": "#/$defs/PackToolSpec"
+        }
+      }
+    },
+    "views": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]*$": {
+          "$ref": "#/$defs/ViewSpec"
+        }
+      }
+    }
+  },
+  "additionalProperties": false,
+  "required": [
+    "schema",
+    "pack"
+  ],
+  "$defs": {
+    "ArchKind": {
+      "description": "Supported CPU architectures for closed-vocabulary predicates.",
+      "type": "string",
+      "enum": [
+        "x86_64",
+        "aarch64",
+        "arm",
+        "x86",
+        "riscv64"
+      ]
+    },
+    "BinName": {
+      "description": "Executable filename without path separators or shell metacharacters.",
+      "type": "string",
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._+-]*$"
+    },
+    "BuiltinProbeId": {
+      "description": "Closed enum of every audited built-in version & identity probe recipe.\n\nUsing a closed enum ensures shareable packs can never reference unreviewed\ncommands and gives editors exact dropdown completion via JSON Schema.",
+      "type": "string",
+      "enum": [
+        "builtin:rustc",
+        "builtin:cargo",
+        "builtin:cargo-nextest",
+        "builtin:just",
+        "builtin:node",
+        "builtin:pnpm",
+        "builtin:bun",
+        "builtin:deno",
+        "builtin:clang",
+        "builtin:gcc",
+        "builtin:mold",
+        "builtin:ld-lld",
+        "builtin:python3",
+        "builtin:uv",
+        "builtin:ruff",
+        "builtin:zig",
+        "builtin:go",
+        "builtin:git",
+        "builtin:docker",
+        "builtin:podman",
+        "builtin:wasm-pack",
+        "builtin:rust-analyzer",
+        "builtin:cargo-fuzz",
+        "builtin:rg",
+        "builtin:fd",
+        "builtin:ast-grep",
+        "builtin:yq"
+      ]
+    },
+    "EntityId": {
+      "description": "Lowercase stable identifier for a group, tool, intent, view, note, probe, or rule.",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "GroupSpec": {
+      "description": "Group metadata or patch with optional parent pointer (`in`) and display `rank`.",
+      "type": "object",
+      "properties": {
+        "in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EntityId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "rank": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint32",
+          "default": null,
+          "minimum": 0
+        },
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "IntentSpec": {
+      "description": "Workflow intent: title, aliases, tool-keyed picks, and keyed notes/caveats.",
+      "type": "object",
+      "properties": {
+        "aka": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "notes": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {},
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9._-]*$": {
+              "$ref": "#/$defs/NoteSpec"
+            }
+          }
+        },
+        "pick": {
+          "type": "object",
+          "additionalProperties": false,
+          "default": {},
+          "patternProperties": {
+            "^[a-z0-9][a-z0-9._-]*$": {
+              "$ref": "#/$defs/PickSpec"
+            }
+          }
+        },
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "title": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "NoteSpec": {
+      "description": "Keyed note/caveat inside an intent.",
+      "type": "object",
+      "properties": {
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "text": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "OsKind": {
+      "description": "Supported operating systems for closed-vocabulary predicates.",
+      "type": "string",
+      "enum": [
+        "linux",
+        "macos",
+        "windows"
+      ]
+    },
+    "OsToolLocator": {
+      "description": "Executable names or well-known installation paths for a specific OS.",
+      "type": "object",
+      "properties": {
+        "bin": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/BinName"
+          }
+        },
+        "path": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "OsToolOverrides": {
+      "description": "Per-OS executable/path overrides for a tool.",
+      "type": "object",
+      "properties": {
+        "linux": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OsToolLocator"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "macos": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OsToolLocator"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "windows": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OsToolLocator"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "PackId": {
+      "description": "Namespaced pack identifier (e.g. `std/rust` or `alice/rust-perf`).",
+      "type": "string",
+      "pattern": "^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9._-]*$"
+    },
+    "PackMeta": {
+      "description": "Metadata header of a shareable pack.",
+      "type": "object",
+      "properties": {
+        "description": {
+          "type": "string",
+          "default": ""
+        },
+        "id": {
+          "$ref": "#/$defs/PackId"
+        },
+        "requires": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PackId"
+          }
+        },
+        "version": {
+          "type": "string"
+        }
+      },
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "version"
+      ]
+    },
+    "PackToolSpec": {
+      "description": "Strictly-typed tool specification allowed in shareable packs and `.routier.toml`.\n\nCan only reference closed `BuiltinProbeId` recipes — never arbitrary commands.",
+      "type": "object",
+      "properties": {
+        "aka": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "bin": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/BinName"
+          }
+        },
+        "core": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "in": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/EntityId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "os": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/OsToolOverrides"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "probe": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/BuiltinProbeId"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "when": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WhenPredicate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "PickSpec": {
+      "description": "Tool recommendation inside an intent.",
+      "type": "object",
+      "properties": {
+        "for": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "run": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "when": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/WhenPredicate"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    },
+    "RendererKind": {
+      "description": "Built-in output renderer style.",
+      "type": "string",
+      "enum": [
+        "agent",
+        "tree",
+        "minimal"
+      ]
+    },
+    "SchemaV1": {
+      "description": "Routier schema version (must be 1).",
+      "type": "integer",
+      "const": 1
+    },
+    "ViewSpec": {
+      "description": "Declarative render view (\"skin\") over built-in renderers.",
+      "type": "object",
+      "properties": {
+        "budget_bytes": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "max_tools_per_group": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
+        "order": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "remove": {
+          "type": "boolean",
+          "default": false
+        },
+        "renderer": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/RendererKind"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "roots": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "WhenPredicate": {
+      "description": "Closed-vocabulary predicate evaluated after probing.\nKeys are logical-AND combined; values inside each list are logical-OR combined.",
+      "type": "object",
+      "properties": {
+        "arch": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/ArchKind"
+          }
+        },
+        "has": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "has_any": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "os": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "$ref": "#/$defs/OsKind"
+          }
+        },
+        "repo": {
+          "type": [
+            "array",
+            "null"
+          ],
+          "default": null,
+          "items": {
+            "type": "string"
+          }
+        },
+        "wsl": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        }
+      },
+      "additionalProperties": false
+    }
+  }
+}

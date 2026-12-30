@@ -1,0 +1,355 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "RpcResponse",
+  "description": "Structured response framed on one ASCII line with `ROUTIER1 `.",
+  "type": "object",
+  "properties": {
+    "error": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
+    "facts": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/HostFacts"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "id": {
+      "type": "string"
+    },
+    "ok": {
+      "type": "boolean",
+      "default": false
+    },
+    "protocol": {
+      "type": "integer",
+      "format": "uint32",
+      "minimum": 0
+    },
+    "routier_version": {
+      "type": "string"
+    },
+    "which": {
+      "type": "object",
+      "additionalProperties": {
+        "$ref": "#/$defs/ToolObservation"
+      }
+    }
+  },
+  "required": [
+    "protocol",
+    "id",
+    "routier_version"
+  ],
+  "$defs": {
+    "GpuInfo": {
+      "description": "GPU adapter metadata.",
+      "type": "object",
+      "properties": {
+        "memory_kind": {
+          "$ref": "#/$defs/GpuMemoryKind",
+          "default": "unknown"
+        },
+        "name": {
+          "type": "string"
+        },
+        "total_mib": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint64",
+          "default": null,
+          "minimum": 0
+        }
+      },
+      "required": [
+        "name"
+      ]
+    },
+    "GpuMemoryKind": {
+      "description": "GPU memory architecture distinction (critical for Apple Silicon unified vs discrete).",
+      "type": "string",
+      "enum": [
+        "unknown",
+        "dedicated",
+        "shared",
+        "unified"
+      ]
+    },
+    "HardwareFacts": {
+      "description": "Static/semi-static hardware profile of a host.",
+      "type": "object",
+      "properties": {
+        "cpu": {
+          "type": "string"
+        },
+        "gpus": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/GpuInfo"
+          }
+        },
+        "march": {
+          "type": "string",
+          "default": ""
+        },
+        "mem_gib": {
+          "type": "number",
+          "format": "double"
+        },
+        "threads": {
+          "type": "integer",
+          "format": "uint",
+          "minimum": 0
+        }
+      },
+      "required": [
+        "cpu",
+        "threads",
+        "mem_gib"
+      ]
+    },
+    "HostFacts": {
+      "description": "Complete observed facts collected from a host (local or remote via `_rpc`).",
+      "type": "object",
+      "properties": {
+        "arch": {
+          "type": "string"
+        },
+        "collected_at": {
+          "type": "integer",
+          "format": "uint64",
+          "minimum": 0
+        },
+        "env_tags": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "env_vars": {
+          "description": "Hashes/presence of checked env vars (stored as hashes/flags, never secret leaks unless non-secret).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "extra_bins": {
+          "description": "Extra unmanaged executables discovered in user bin dirs (e.g. `~/.cargo/bin`).",
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "host": {
+          "type": "string"
+        },
+        "hw": {
+          "$ref": "#/$defs/HardwareFacts"
+        },
+        "live": {
+          "$ref": "#/$defs/LiveFacts"
+        },
+        "machine_id": {
+          "type": "string",
+          "default": ""
+        },
+        "os": {
+          "type": "string"
+        },
+        "probes": {
+          "description": "Evaluated local custom probe results (e.g. `layr`, `rapl`, `cargo_cfg`).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "sysctls": {
+          "description": "Selected sysctl values collected locally (Linux/macOS).",
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {}
+        },
+        "tools": {
+          "description": "Observed tools keyed by stable tool ID (or extra binary name).",
+          "type": "object",
+          "additionalProperties": {
+            "$ref": "#/$defs/ToolObservation"
+          },
+          "default": {}
+        },
+        "wsl": {
+          "type": "boolean",
+          "default": false
+        }
+      },
+      "required": [
+        "host",
+        "os",
+        "arch",
+        "collected_at",
+        "hw",
+        "live"
+      ]
+    },
+    "LiveFacts": {
+      "description": "Live telemetry snapshot of a host.",
+      "type": "object",
+      "properties": {
+        "free_gib": {
+          "type": "number",
+          "format": "double"
+        },
+        "load_1m": {
+          "type": [
+            "number",
+            "null"
+          ],
+          "format": "double"
+        },
+        "power": {
+          "$ref": "#/$defs/PowerState"
+        }
+      },
+      "required": [
+        "free_gib",
+        "power"
+      ]
+    },
+    "PowerState": {
+      "description": "Power supply state.",
+      "oneOf": [
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "ac"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "charging": {
+              "type": "boolean"
+            },
+            "kind": {
+              "type": "string",
+              "const": "battery"
+            },
+            "percent": {
+              "type": "integer",
+              "format": "uint8",
+              "maximum": 255,
+              "minimum": 0
+            }
+          },
+          "required": [
+            "kind",
+            "percent",
+            "charging"
+          ]
+        },
+        {
+          "type": "object",
+          "properties": {
+            "kind": {
+              "type": "string",
+              "const": "unknown"
+            }
+          },
+          "required": [
+            "kind"
+          ]
+        }
+      ]
+    },
+    "ToolObservation": {
+      "description": "Observation of a single tool on a host.",
+      "type": "object",
+      "properties": {
+        "bin_name": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "is_shim": {
+          "type": "boolean",
+          "default": false
+        },
+        "path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "resolved_path": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "status": {
+          "$ref": "#/$defs/ToolStatus"
+        },
+        "version": {
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
+        "version_source": {
+          "$ref": "#/$defs/VersionSource",
+          "default": "none"
+        }
+      },
+      "required": [
+        "status"
+      ]
+    },
+    "ToolStatus": {
+      "description": "Tri+ state status for an observed tool.",
+      "type": "string",
+      "enum": [
+        "present",
+        "unverified",
+        "absent",
+        "unknown",
+        "failed"
+      ]
+    },
+    "VersionSource": {
+      "description": "How the version string was obtained.",
+      "type": "string",
+      "enum": [
+        "none",
+        "metadata",
+        "subprocess",
+        "cache"
+      ]
+    }
+  }
+}

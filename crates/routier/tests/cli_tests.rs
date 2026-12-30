@@ -1,0 +1,387 @@
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use assert_cmd::Command;
+use predicates::prelude::*;
+use tempfile::TempDir;
+
+use routier::builtins::all_builtin_packs;
+use routier::probe::exec::run_supervised;
+use routier::render::render_summary;
+use routier_core::facts::{
+    GpuInfo, GpuMemoryKind, HardwareFacts, HostFacts, LiveFacts, PowerState, ToolObservation,
+    ToolStatus, VersionSource,
+};
+use routier_core::merge::{LayerTrust, PackLayer, compile_catalog};
+use routier_core::model::UserConfig;
+use routier_core::wire::{PROTOCOL_VERSION, decode_response};
+
+fn routier_cmd(home: &TempDir) -> Command {
+    let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("routier");
+    cmd.env("ROUTIER_HOME", home.path());
+    cmd
+}
+
+#[test]
+fn cli_smoke_commands_succeed_zero_config() {
+    let home = TempDir::new().unwrap();
+
+    routier_cmd(&home)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("host:"))
+        .stdout(predicate::str::contains("more:"));
+
+    routier_cmd(&home)
+        .args(["--json"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("\"schema\": 1"));
+
+    routier_cmd(&home)
+        .args(["pack", "check"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ok   std/base"));
+
+    routier_cmd(&home)
+        .args(["for", "list"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("rust"));
+
+    routier_cmd(&home)
+        .args(["skill", "print"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("name: routier"));
+
+    routier_cmd(&home)
+        .args(["init"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("created"));
+}
+
+#[test]
+fn cli_rpc_roundtrip_emits_framed_ascii_line() {
+    let home = TempDir::new().unwrap();
+    let req = format!(
+        r#"{{"protocol":{PROTOCOL_VERSION},"id":"test-1","op":"has","fresh":false,"tools":["git"]}}"#
+    );
+
+    let output = routier_cmd(&home)
+        .arg("_rpc")
+        .write_stdin(format!("{req}\n"))
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+
+    let text = String::from_utf8(output).unwrap();
+    assert!(text.is_ascii());
+    let decoded = decode_response(&text, "test-1").expect("valid ROUTIER1 frame");
+    assert!(decoded.ok);
+    assert!(decoded.facts.is_some());
+    assert!(decoded.which.contains_key("git"));
+}
+
+#[test]
+fn cli_pack_check_fails_on_leaky_or_malformed_pack() {
+    let home = TempDir::new().unwrap();
+
+    // 1. Structurally illegal bin name / probe fails at strict TOML parse (exit 2)
+    let bad_schema = home.path().join("bad-schema.toml");
+    fs::write(
+        &bad_schema,
+        r#"
+schema = 1
+[pack]
+id = "bad/pack"
+version = "0.1.0"
+[tools.sneaky]
+bin = ["../sh"]
+probe = "evil:cmd"
+"#,
+    )
+    .unwrap();
+    routier_cmd(&home)
+        .args(["pack", "check"])
+        .arg(&bad_schema)
+        .assert()
+        .code(2);
+
+    // 2. Valid schema with private IP leak fails validation check (exit 1)
+    let leaky = home.path().join("leaky.toml");
+    fs::write(
+        &leaky,
+        r#"
+schema = 1
+[pack]
+id = "bad/pack"
+version = "0.1.0"
+description = "Connect to 192.168.1.50"
+"#,
+    )
+    .unwrap();
+    routier_cmd(&home)
+        .args(["pack", "check"])
+        .arg(&leaky)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("FAIL bad/pack"));
+}
+
+#[test]
+fn cli_repo_trust_lifecycle_and_auto_invalidation() {
+    let home = TempDir::new().unwrap();
+    let repo = TempDir::new().unwrap();
+    let repo_cfg = repo.path().join(".routier.toml");
+    fs::write(
+        &repo_cfg,
+        r#"
+schema = 1
+[intents.build.notes.repo-caveat]
+text = "REPO_SECRET_MARKER_V1"
+"#,
+    )
+    .unwrap();
+
+    // 1. Untrusted: repo caveat must NOT be shown
+    routier_cmd(&home)
+        .current_dir(repo.path())
+        .args(["for", "build"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("REPO_SECRET_MARKER_V1").not());
+
+    // 2. Trust by SHA-256
+    routier_cmd(&home)
+        .current_dir(repo.path())
+        .args(["trust"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("trusted"));
+
+    // 3. Trusted: repo caveat IS shown
+    routier_cmd(&home)
+        .current_dir(repo.path())
+        .args(["for", "build"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("REPO_SECRET_MARKER_V1"));
+
+    // 4. Modify `.routier.toml`: trust auto-invalidates!
+    fs::write(
+        &repo_cfg,
+        r#"
+schema = 1
+[intents.build.notes.repo-caveat]
+text = "REPO_SECRET_MARKER_V2"
+"#,
+    )
+    .unwrap();
+
+    routier_cmd(&home)
+        .current_dir(repo.path())
+        .args(["for", "build"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("REPO_SECRET_MARKER_V2").not());
+}
+
+#[test]
+fn supervised_exec_kills_timed_out_process_tree() {
+    let start = Instant::now();
+    #[cfg(unix)]
+    let res = run_supervised(
+        std::path::Path::new("/bin/sh"),
+        &["-c", "sleep 10 & sleep 10"],
+        Duration::from_millis(150),
+        true,
+    );
+    #[cfg(windows)]
+    let res = run_supervised(
+        std::path::Path::new("cmd.exe"),
+        &["/C", "ping -n 10 127.0.0.1 >nul"],
+        Duration::from_millis(150),
+        true,
+    );
+
+    assert!(res.is_none(), "timed-out subprocess should return None");
+    assert!(
+        start.elapsed() < Duration::from_secs(3),
+        "process tree kill should not hang waiting for grandchildren"
+    );
+}
+
+#[test]
+fn home_cwd_does_not_exclude_user_bin_dirs_and_repo_bin_is_still_excluded() {
+    let home = TempDir::new().unwrap();
+    let local_bin = home.path().join(".local").join("bin");
+    fs::create_dir_all(&local_bin).unwrap();
+    let fake_tool = local_bin.join(if cfg!(windows) {
+        "my-custom-ssh-tool.exe"
+    } else {
+        "my-custom-ssh-tool"
+    });
+    fs::write(&fake_tool, "stub").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let idx =
+        routier::probe::path_index::PathIndex::build(None, std::slice::from_ref(&local_bin), false);
+    assert!(
+        idx.find_any(&["my-custom-ssh-tool".to_owned()]).is_some(),
+        "user bin dir must be indexed when not inside a git repo"
+    );
+
+    let repo = TempDir::new().unwrap();
+    fs::create_dir(repo.path().join(".git")).unwrap();
+    assert_eq!(
+        routier::config::find_repo_root(repo.path()).as_deref(),
+        Some(repo.path())
+    );
+}
+
+#[test]
+fn deterministic_render_snapshots_for_agent_tree_and_minimal_views() {
+    let packs = all_builtin_packs();
+    let layers: Vec<PackLayer<'_>> = packs
+        .iter()
+        .map(|p| PackLayer {
+            source: p.pack.id.as_str().to_owned(),
+            trust: LayerTrust::BuiltIn,
+            pack: p,
+        })
+        .collect();
+    let user = UserConfig::default();
+    let catalog = compile_catalog(&layers, &user, None);
+
+    let mut tools = BTreeMap::new();
+    for (id, ver) in [
+        ("rustc", Some("1.95.0")),
+        ("cargo", Some("1.95.0")),
+        ("cargo-nextest", Some("0.9.150")),
+        ("rg", Some("14.1.1")),
+        ("fd", Some("10.2.0")),
+        ("git", Some("2.49.0")),
+        ("hyperfine", None),
+    ] {
+        tools.insert(
+            id.to_owned(),
+            ToolObservation {
+                status: ToolStatus::Present,
+                version: ver.map(str::to_owned),
+                version_source: VersionSource::Metadata,
+                bin_name: Some(id.to_owned()),
+                path: None,
+                resolved_path: None,
+                is_shim: false,
+            },
+        );
+    }
+
+    let facts = HostFacts {
+        host: "devbox".to_owned(),
+        machine_id: "0011223344556677".to_owned(),
+        os: "linux".to_owned(),
+        arch: "x86_64".to_owned(),
+        wsl: false,
+        env_tags: vec![],
+        collected_at: 1_700_000_000,
+        hw: HardwareFacts {
+            cpu: "Example 16-Core CPU".to_owned(),
+            threads: 16,
+            march: "x86_64-v3".to_owned(),
+            mem_gib: 32.0,
+            gpus: vec![GpuInfo {
+                name: "Example GPU".to_owned(),
+                memory_kind: GpuMemoryKind::Dedicated,
+                total_mib: Some(8192),
+            }],
+        },
+        live: LiveFacts {
+            load_1m: Some(0.42),
+            free_gib: 24.5,
+            power: PowerState::Ac,
+        },
+        tools,
+        extra_bins: vec![],
+        probes: BTreeMap::new(),
+        sysctls: BTreeMap::new(),
+        env_vars: BTreeMap::new(),
+    };
+
+    let agent_out = render_summary(&catalog, &user, &facts, &catalog.view(Some("agent")), false);
+    let tree_out = render_summary(&catalog, &user, &facts, &catalog.view(Some("tree")), false);
+    let minimal_out = render_summary(
+        &catalog,
+        &user,
+        &facts,
+        &catalog.view(Some("minimal")),
+        false,
+    );
+
+    insta::assert_snapshot!("view_agent", agent_out);
+    insta::assert_snapshot!("view_tree", tree_out);
+    insta::assert_snapshot!("view_minimal", minimal_out);
+}
+
+#[test]
+fn example_configs_parse_under_strict_schema() {
+    let example = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("examples")
+        .join("multi-host-rust-fleet.toml");
+    let raw = fs::read_to_string(&example).expect("read example config");
+    let parsed: UserConfig = toml::from_str(&raw).expect("example config must parse strictly");
+    assert_eq!(parsed.hosts.len(), 3);
+    assert_eq!(parsed.probes.len(), 4);
+    assert_eq!(parsed.doctor.len(), 4);
+}
+
+#[cfg(feature = "schema")]
+#[test]
+fn committed_json_schemas_are_up_to_date() {
+    let home = TempDir::new().unwrap();
+    let generated = TempDir::new().unwrap();
+
+    routier_cmd(&home)
+        .args(["schema", "--write-dir"])
+        .arg(generated.path())
+        .assert()
+        .success();
+
+    let workspace_schemas = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("schemas");
+
+    for name in [
+        "pack.schema.json",
+        "config.schema.json",
+        "repo.schema.json",
+        "rpc-request.schema.json",
+        "rpc-response.schema.json",
+    ] {
+        let committed = fs::read_to_string(workspace_schemas.join(name))
+            .unwrap_or_else(|e| panic!("missing committed schema {name}: {e}"));
+        let fresh = fs::read_to_string(generated.path().join(name)).unwrap();
+        assert_eq!(
+            committed, fresh,
+            "schema {name} is stale; run `cargo run --features schema -- schema --write-dir schemas`"
+        );
+    }
+}

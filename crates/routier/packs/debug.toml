@@ -1,0 +1,31 @@
+#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/pack.schema.json
+schema = 1
+
+[pack]
+id = "std/debug"
+version = "0.1.0"
+description = "Native debuggers, coredumps, syscall/eBPF tracers, and HTTP inspection"
+requires = ["std/base"]
+
+[groups]
+debug = { title = "Debug", rank = 60 }
+
+[tools]
+gdb         = { in = "debug" }
+lldb        = { in = "debug" }
+coredumpctl = { in = "debug", when = { os = ["linux"] } }
+strace      = { in = "debug", when = { os = ["linux"] } }
+bpftrace    = { in = "debug", when = { os = ["linux"] } }
+mitmproxy   = { in = "debug" }
+
+[intents.debug]
+title = "Native debugging, coredumps, syscall/eBPF tracing, and HTTP inspection"
+aka   = ["trace", "coredump", "http"]
+
+[intents.debug.pick]
+gdb         = { for = "interactive native debugging", run = ["gdb --args <bin> <args>"] }
+lldb        = { for = "LLVM native debugger", run = ["lldb -- <bin> <args>"] }
+coredumpctl = { for = "post-mortem crash backtraces", run = ["coredumpctl debug"], when = { os = ["linux"] } }
+strace      = { for = "syscall, file, and network tracing without rebuilds", run = ["strace -f -e trace=file,network <bin>"], when = { os = ["linux"] } }
+bpftrace    = { for = "kernel and userspace eBPF dynamic tracing", run = ["bpftrace -e '<probe>'"], when = { os = ["linux"] } }
+mitmproxy   = { for = "intercept and inspect HTTP/HTTPS traffic", run = ["mitmproxy"] }

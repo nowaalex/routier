@@ -1,0 +1,10 @@
+---
+source: crates/routier/tests/cli_tests.rs
+expression: minimal_out
+---
+devbox linux/x86_64 16t 32.0GiB (24.5G free) AC
+core     rustc cargo
+vcs      git
+test     cargo-nextest
+search   rg fd
+bench    hyperfine

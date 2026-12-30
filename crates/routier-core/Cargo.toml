@@ -1,0 +1,28 @@
+[package]
+name = "routier-core"
+description = "Pure core data model, pack merger, provenance, intent resolver, doctor engine, and wire protocol for Routier"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = []
+schema = ["dep:schemars"]
+
+[dependencies]
+indexmap.workspace = true
+regex-lite.workspace = true
+schemars = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+versions.workspace = true
+
+[dev-dependencies]
+insta.workspace = true
+toml.workspace = true
+
+[lints]
+workspace = true

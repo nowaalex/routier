@@ -1,0 +1,64 @@
+#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/pack.schema.json
+schema = 1
+
+[pack]
+id = "std/desktop"
+version = "0.1.0"
+description = "Headless Wayland/UI automation, browsers, media/GPU checks, and OS package managers"
+requires = ["std/base"]
+
+[groups]
+desktop         = { title = "Desktop", rank = 70 }
+desktop-wayland = { in = "desktop", title = "Wayland / Sway", rank = 71 }
+desktop-media   = { in = "desktop", title = "Browsers & Media", rank = 72 }
+desktop-pkg     = { in = "desktop", title = "Packaging & OS", rank = 73 }
+
+[tools]
+sway                  = { in = "desktop-wayland", when = { os = ["linux"] } }
+swaymsg               = { in = "desktop-wayland", when = { os = ["linux"] } }
+grim                  = { in = "desktop-wayland", when = { os = ["linux"] } }
+wtype                 = { in = "desktop-wayland", when = { os = ["linux"] } }
+wf-recorder           = { in = "desktop-wayland", when = { os = ["linux"] } }
+wl-copy               = { in = "desktop-wayland", when = { os = ["linux"] } }
+wl-paste              = { in = "desktop-wayland", when = { os = ["linux"] } }
+dbus-run-session      = { in = "desktop-wayland", when = { os = ["linux"] } }
+chromium              = { in = "desktop-media", bin = ["chromium", "chromium-browser"] }
+magick                = { in = "desktop-media", aka = ["imagemagick"] }
+ffmpeg                = { in = "desktop-media" }
+vulkaninfo            = { in = "desktop-media" }
+scrcpy                = { in = "desktop-media" }
+dpkg-deb              = { in = "desktop-pkg", when = { os = ["linux"] } }
+desktop-file-validate = { in = "desktop-pkg", when = { os = ["linux"] } }
+brew                  = { in = "desktop-pkg", when = { os = ["macos", "linux"] } }
+xcodebuild            = { in = "desktop-pkg", when = { os = ["macos"] } }
+xcrun                 = { in = "desktop-pkg", when = { os = ["macos"] } }
+winget                = { in = "desktop-pkg", when = { os = ["windows"] } }
+scoop                 = { in = "desktop-pkg", when = { os = ["windows"] } }
+choco                 = { in = "desktop-pkg", when = { os = ["windows"] } }
+pwsh                  = { in = "desktop-pkg", when = { os = ["windows", "macos", "linux"] } }
+
+[tools.google-chrome]
+in  = "desktop-media"
+bin = ["google-chrome-stable", "google-chrome"]
+aka = ["google-chrome-stable", "chrome"]
+
+[tools.google-chrome.os.macos]
+path = ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+
+[tools.google-chrome.os.windows]
+path = ["{programfiles}/Google/Chrome/Application/chrome.exe"]
+
+[intents.desktop]
+title = "Headless UI tests, browsers, screenshots/recording, GPU checks, and packaging"
+aka   = ["ui", "browser", "wayland", "gpu"]
+
+[intents.desktop.pick]
+sway                  = { for = "headless Wayland compositor for UI tests", run = ["WLR_BACKENDS=headless dbus-run-session sway -c <cfg>"], when = { os = ["linux"] } }
+grim                  = { for = "Wayland screenshots and image diffing", run = ["grim <out.png> && magick compare -metric AE a.png b.png diff.png"], when = { os = ["linux"] } }
+wf-recorder           = { for = "Wayland screen recording", run = ["wf-recorder -f <out.mp4>"], when = { os = ["linux"] } }
+chromium              = { for = "headless browser and E2E verification", run = ["chromium --headless --dump-dom <url>"] }
+magick                = { for = "image comparison and conversion", run = ["magick compare -metric AE a.png b.png diff.png"] }
+ffmpeg                = { for = "video/audio transcoding and inspection", run = ["ffmpeg -i <in> <out>"] }
+vulkaninfo            = { for = "GPU and Vulkan driver diagnostics", run = ["vulkaninfo --summary"] }
+desktop-file-validate = { for = "Linux .desktop entry validation", run = ["desktop-file-validate <app.desktop>"], when = { os = ["linux"] } }
+dpkg-deb              = { for = "Debian package inspection", run = ["dpkg-deb --info <pkg.deb>"], when = { os = ["linux"] } }

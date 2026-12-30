@@ -1,0 +1,25 @@
+#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/pack.schema.json
+schema = 1
+
+[pack]
+id = "std/go"
+version = "0.1.0"
+description = "Go toolchain, linter, and debugger"
+requires = ["std/base"]
+
+[groups]
+go = { title = "Go", rank = 37 }
+
+[tools]
+go            = { in = "go", probe = "builtin:go", core = true }
+golangci-lint = { in = "go" }
+dlv           = { in = "go", aka = ["delve"] }
+
+[intents.go]
+title = "Go builds, tests, linting, and debugging"
+aka   = ["golang"]
+
+[intents.go.pick]
+go            = { for = "Go build and race-detector test runner", run = ["go test -race ./..."] }
+golangci-lint = { for = "aggregated Go linter suite", run = ["golangci-lint run"] }
+dlv           = { for = "Go debugger (Delve)", run = ["dlv debug ./..."] }

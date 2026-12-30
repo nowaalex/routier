@@ -1,0 +1,111 @@
+#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/config.schema.json
+# Example multi-host Routier user configuration (~/.config/routier/config.toml).
+# Demonstrates custom trusted probes, fleet topology, host-expected probe states,
+# personal tool hierarchy overrides, and declarative cross-host doctor rules.
+
+schema = 1
+
+packs = [
+  "std/base",
+  "std/rust",
+  "std/web",
+  "std/python",
+  "std/go",
+  "std/profile",
+  "std/debug",
+  "std/desktop",
+]
+default_view = "agent"
+
+# Example personal hierarchy tweak
+# [groups.favourites]
+# title = "Favourites"
+# rank = 1
+# [tools.rg]
+# in = "favourites"
+# [tools.sccache]
+# remove = true
+
+# Trusted local custom probes (only allowed in user config, never in shared packs)
+[probes.rapl]
+kind = "file_access"
+path = "/sys/class/powercap/intel-rapl:0/energy_uj"
+when = { os = ["linux"] }
+
+[probes.cargo_cfg]
+kind = "file_hash"
+path = "~/.cargo/config.toml"
+show_in_summary = false
+
+[probes.playwright_chromium]
+kind = "dir_glob_latest"
+path = "~/.cache/ms-playwright"
+prefix = "chromium-"
+default = "none"
+show_in_summary = false
+
+[probes.layr]
+kind = "command"
+cmd = ["layr", "daemon", "status"]
+timeout_ms = 2000
+ttl_secs = 15
+default = "down"
+
+[[probes.layr.rules]]
+contains = "layr-host: RUNNING"
+and_contains = "sync=continuous"
+value = "continuous"
+
+[[probes.layr.rules]]
+contains = "layr-host: RUNNING"
+value = "hub/running"
+
+# Fleet topology
+[fleet]
+hub = "build-hub"
+hosts = ["build-hub", "home-worker", "laptop"]
+
+[hosts.build-hub]
+ssh = "build-hub"
+role = "hub / heavy builds"
+tags = ["linux", "builder", "hub"]
+unique = ["16c/32t 64GiB", "2x2TB NVMe"]
+avoid = ["No Docker installed"]
+probes = { layr = "hub/running" }
+
+[hosts.home-worker]
+ssh = "home-worker"
+role = "always-on worker"
+tags = ["linux", "builder", "docker"]
+unique = ["14c/20t 32GiB", "Docker", "dGPU"]
+avoid = ["Never publish caches to hub"]
+probes = { layr = "continuous" }
+
+[hosts.laptop]
+ssh = "laptop"
+role = "interactive laptop"
+tags = ["linux", "desktop", "docker"]
+unique = ["8c/16t 32GiB", "Wayland desktop"]
+avoid = ["Often on battery; offload heavy builds to hub"]
+probes = { layr = "continuous" }
+
+# Declarative cross-host doctor rules
+[doctor.rustc-drift]
+fact = "tool.rustc.version"
+assert = { kind = "same-fleet" }
+
+[doctor.cargo-cfg-drift]
+fact = "probe.cargo_cfg"
+assert = { kind = "same-fleet" }
+
+[doctor.perf-paranoid]
+fact = "sysctl.kernel.perf_event_paranoid"
+assert = { kind = "max", value = "-1" }
+when = { os = ["linux"], has = ["perf"] }
+fix = "sudo sysctl kernel.perf_event_paranoid=-1"
+
+[doctor.ptrace-scope]
+fact = "sysctl.kernel.yama.ptrace_scope"
+assert = { kind = "eq", value = "0" }
+when = { os = ["linux"], has = ["gdb"] }
+fix = "sudo sysctl kernel.yama.ptrace_scope=0"

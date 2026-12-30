@@ -1,0 +1,10 @@
+---
+source: crates/routier/tests/cli_tests.rs
+expression: tree_out
+---
+core (Core): rustc=1.95.0, cargo=1.95.0
+vcs (VCS): git=2.49.0
+test (Test): cargo-nextest=0.9.150
+search (Search)
+  search-text (Text & Files): rg=14.1.1, fd=10.2.0
+bench (Bench): hyperfine

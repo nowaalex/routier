@@ -1,0 +1,51 @@
+#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/pack.schema.json
+schema = 1
+
+[pack]
+id = "std/profile"
+version = "0.1.0"
+description = "CPU, heap, frame/zone, async profiling, and wall-clock/instruction-count benchmarking"
+requires = ["std/base"]
+
+[groups]
+profile = { title = "Profile", rank = 50 }
+bench   = { title = "Bench", rank = 55 }
+
+[tools]
+samply           = { in = "profile" }
+perf             = { in = "profile", when = { os = ["linux"] } }
+heaptrack        = { in = "profile", when = { os = ["linux"] } }
+tracy            = { in = "profile" }
+tracy-capture    = { in = "profile" }
+tracy-profiler   = { in = "profile" }
+tracy-csvexport  = { in = "profile" }
+flamegraph       = { in = "profile" }
+cargo-flamegraph = { in = "profile" }
+valgrind         = { in = "profile", when = { os = ["linux"] } }
+tokio-console    = { in = "profile" }
+hyperfine        = { in = "bench" }
+gungraun-runner  = { in = "bench" }
+
+[intents.profile]
+title = "CPU, heap, frame/zone (Tracy), async, and memory profiling"
+aka   = ["perf", "flamegraph", "heap", "cpu"]
+
+[intents.profile.pick]
+samply           = { for = "low-overhead sampling CPU profiler (Firefox Profiler UI)", run = ["samply record --save-only -o profile.json.gz -- <cmd>"] }
+heaptrack        = { for = "fast heap allocation, peak RSS & leak profiler", run = ["heaptrack <bin> <args> && heaptrack_print heaptrack.<bin>.<pid>.zst"], when = { os = ["linux"] } }
+perf             = { for = "raw PMU hardware counters and call-graph sampling", run = ["perf record -g --call-graph dwarf -- <cmd> && perf report --stdio"], when = { os = ["linux"] } }
+tracy-capture    = { for = "instrumented nanosecond zone timeline capture & CSV export", run = ["tracy-capture -o trace.tracy && tracy-csvexport trace.tracy"] }
+cargo-flamegraph = { for = "quick SVG flamegraph for Rust binaries", run = ["cargo flamegraph -- <args>"] }
+tokio-console    = { for = "live async task/waker inspection", run = ["tokio-console"] }
+valgrind         = { for = "memory error and leak analysis", run = ["valgrind --leak-check=full <bin>"], when = { os = ["linux"] } }
+
+[intents.profile.notes.on-demand]
+text = "Only profile when investigating performance; avoid speculative profiling runs."
+
+[intents.bench]
+title = "CLI wall-clock benchmarks and deterministic instruction-count microbenchmarks"
+aka   = ["benchmark", "hyperfine"]
+
+[intents.bench.pick]
+hyperfine       = { for = "statistical CLI wall-clock comparison", run = ["hyperfine --warmup 3 '<cmd_a>' '<cmd_b>'"] }
+gungraun-runner = { for = "deterministic instruction-count microbenchmarks", run = ["cargo bench --bench <name>"] }
