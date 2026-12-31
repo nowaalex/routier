@@ -20,37 +20,43 @@ use syn::spanned::Spanned;
 use syn::visit::{self, Visit};
 use syn::{Attribute, Expr, ImplItem, Item, Lit, TraitItem, UseTree};
 
-/// Per-file production token ceilings (forces modularization before god-files form).
+/// Per-file production token ceilings (every reachable `crates/*/src/*.rs` must be listed).
 const FILE_TOKEN_BUDGETS: &[(&str, usize)] = &[
-    ("crates/routier-core/src/types.rs", 1_650),
+    ("crates/routier-core/src/lib.rs", 150),
+    ("crates/routier-core/src/types.rs", 1_500),
     ("crates/routier-core/src/model.rs", 3_300),
     ("crates/routier-core/src/builtin_probes.rs", 1_250),
-    ("crates/routier-core/src/facts.rs", 1_400),
-    ("crates/routier-core/src/merge.rs", 4_400),
-    ("crates/routier-core/src/validate.rs", 1_100),
-    ("crates/routier-core/src/intent.rs", 1_350),
+    ("crates/routier-core/src/facts.rs", 1_450),
+    ("crates/routier-core/src/snapshot.rs", 250),
+    ("crates/routier-core/src/merge.rs", 3_950),
+    ("crates/routier-core/src/validate.rs", 950),
+    ("crates/routier-core/src/intent.rs", 1_250),
     ("crates/routier-core/src/doctor.rs", 2_100),
-    ("crates/routier-core/src/pick.rs", 2_350),
+    ("crates/routier-core/src/pick.rs", 2_050),
     ("crates/routier-core/src/wire.rs", 900),
-    ("crates/routier/src/cli.rs", 6_800),
-    ("crates/routier/src/config.rs", 1_900),
-    ("crates/routier/src/cache.rs", 1_100),
-    ("crates/routier/src/ssh.rs", 3_200),
-    ("crates/routier/src/render.rs", 4_500),
-    ("crates/routier/src/guide.rs", 1_800),
-    ("crates/routier/src/skill.rs", 1_350),
-    ("crates/routier/src/setup.rs", 1_450),
-    ("crates/routier/src/bootstrap.rs", 1_950),
-    ("crates/routier/src/probe/mod.rs", 3_600),
-    ("crates/routier/src/probe/hw.rs", 1_950),
-    ("crates/routier/src/probe/path_index.rs", 2_600),
-    ("crates/routier/src/probe/metadata.rs", 1_900),
-    ("crates/routier/src/probe/custom.rs", 1_550),
-    ("crates/routier/src/probe/exec.rs", 800),
+    ("crates/routier/src/lib.rs", 100),
+    ("crates/routier/src/main.rs", 50),
+    ("crates/routier/src/builtins.rs", 300),
+    ("crates/routier/src/trust.rs", 650),
+    ("crates/routier/src/cli.rs", 6_500),
+    ("crates/routier/src/config.rs", 1_950),
+    ("crates/routier/src/cache.rs", 850),
+    ("crates/routier/src/ssh.rs", 2_800),
+    ("crates/routier/src/render.rs", 4_300),
+    ("crates/routier/src/guide.rs", 1_700),
+    ("crates/routier/src/skill.rs", 1_100),
+    ("crates/routier/src/setup.rs", 1_650),
+    ("crates/routier/src/bootstrap.rs", 2_100),
+    ("crates/routier/src/probe/mod.rs", 3_300),
+    ("crates/routier/src/probe/hw.rs", 1_700),
+    ("crates/routier/src/probe/path_index.rs", 2_000),
+    ("crates/routier/src/probe/metadata.rs", 1_750),
+    ("crates/routier/src/probe/custom.rs", 1_350),
+    ("crates/routier/src/probe/exec.rs", 900),
 ];
 
 /// Workspace-wide production token ceiling across all reachable `crates/*/src/*.rs`.
-const TOTAL_PROD_TOKEN_BUDGET: usize = 53_500;
+const TOTAL_PROD_TOKEN_BUDGET: usize = 50_500;
 
 /// Forbidden `std::*` I/O modules inside pure `routier-core`.
 const FORBIDDEN_CORE_STD_MODS: &[&str] = &["fs", "process", "env", "net"];
@@ -654,6 +660,11 @@ fn prod_token_budgets_and_core_purity() {
                     audit.prod_tokens
                 ));
             }
+        } else {
+            errors.push(format!(
+                "unlisted production file {rel} ({} tokens): add it to FILE_TOKEN_BUDGETS",
+                audit.prod_tokens
+            ));
         }
     }
 

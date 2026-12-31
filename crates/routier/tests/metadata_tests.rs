@@ -67,6 +67,9 @@ Version: 1:2.49.0+ds-1";
     assert_eq!(map.get("ripgrep").map(String::as_str), Some("14.1.1"));
     assert_eq!(map.get("git").map(String::as_str), Some("2.49.0"));
     assert!(!map.contains_key("removed-pkg"));
+
+    let crlf = sample.replace('\n', "\r\n");
+    assert_eq!(parse_dpkg_status(&crlf), map);
 }
 
 #[test]

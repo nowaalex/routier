@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
 use routier_core::builtin_probes::{ProbeParseOutcome, lookup_builtin_probe};
-use routier_core::doctor::{HostDoctorSnapshot, evaluate_doctor};
+use routier_core::doctor::{evaluate_doctor, is_version_greater};
 use routier_core::facts::{HostFacts, RepoContext, ToolObservation, ToolStatus, VersionSource};
 use routier_core::intent::{evaluate_intent, resolve_intent};
 use routier_core::merge::{LayerTrust, PackLayer, ResolvedToolProbe, compile_catalog};
@@ -16,6 +16,7 @@ use routier_core::model::{
     DoctorAssert, DoctorRule, DoctorScope, DoctorSeverity, HostConfig, PackFile, RepoConfig,
     UserConfig, WhenPredicate,
 };
+use routier_core::snapshot::HostSnapshot;
 use routier_core::types::{BuiltinProbeId, EntityId, FactKey, OsKind};
 use routier_core::validate::{LeakScanContext, validate_pack};
 use routier_core::wire::{PROTOCOL_VERSION, RpcResponse, decode_response, encode_response};
@@ -579,7 +580,7 @@ fn doctor_evaluates_drift_cohorts_and_redacts_env_values() {
     let report = evaluate_doctor(
         &rules,
         &[
-            HostDoctorSnapshot {
+            HostSnapshot {
                 host: "server".to_owned(),
                 online: true,
                 facts: Some(h1),
@@ -587,8 +588,9 @@ fn doctor_evaluates_drift_cohorts_and_redacts_env_values() {
                     tags: vec![EntityId::parse("rust").unwrap()],
                     ..HostConfig::default()
                 },
+                ..HostSnapshot::default()
             },
-            HostDoctorSnapshot {
+            HostSnapshot {
                 host: "laptop".to_owned(),
                 online: true,
                 facts: Some(h2),
@@ -596,6 +598,7 @@ fn doctor_evaluates_drift_cohorts_and_redacts_env_values() {
                     tags: vec![EntityId::parse("rust").unwrap()],
                     ..HostConfig::default()
                 },
+                ..HostSnapshot::default()
             },
         ],
         &RepoContext::default(),
@@ -643,7 +646,7 @@ fn wire_protocol_ignores_motd_noise_and_escapes_non_ascii() {
 fn pick_filters_hard_constraints_ranks_ac_and_explains_rejections() {
     use routier_core::facts::{HardwareFacts, LiveFacts, PowerState};
     use routier_core::model::{PickRule, PickSortKey};
-    use routier_core::pick::{HostPickCandidate, PickRequest, evaluate_pick};
+    use routier_core::pick::{PickRequest, evaluate_pick};
 
     let cat = compile_catalog(&[], &UserConfig::default(), None);
 
@@ -684,7 +687,7 @@ fn pick_filters_hard_constraints_ranks_ac_and_explains_rejections() {
         };
 
     let hosts = vec![
-        HostPickCandidate {
+        HostSnapshot {
             host: "hub".to_owned(),
             is_local: true,
             online: true,
@@ -693,8 +696,9 @@ fn pick_filters_hard_constraints_ranks_ac_and_explains_rejections() {
                 role: Some("hub".to_owned()),
                 ..HostConfig::default()
             },
+            ..HostSnapshot::default()
         },
-        HostPickCandidate {
+        HostSnapshot {
             host: "worker".to_owned(),
             is_local: false,
             online: true,
@@ -704,8 +708,9 @@ fn pick_filters_hard_constraints_ranks_ac_and_explains_rejections() {
                 exec_hint: Some("ssh {host} -- <cmd>".to_owned()),
                 ..HostConfig::default()
             },
+            ..HostSnapshot::default()
         },
-        HostPickCandidate {
+        HostSnapshot {
             host: "laptop".to_owned(),
             is_local: false,
             online: true,
@@ -723,6 +728,7 @@ fn pick_filters_hard_constraints_ranks_ac_and_explains_rejections() {
                 role: Some("laptop".to_owned()),
                 ..HostConfig::default()
             },
+            ..HostSnapshot::default()
         },
     ];
 
@@ -744,4 +750,436 @@ fn pick_filters_hard_constraints_ranks_ac_and_explains_rejections() {
     assert_eq!(report.rejected.len(), 1);
     assert_eq!(report.rejected[0].host, "hub");
     assert!(report.rejected[0].reasons[0].contains("missing docker"));
+}
+
+#[test]
+fn audit_regressions_missing_tool_min_rule_versions_and_os_union() {
+    use routier_core::builtin_probes::short_version;
+    use routier_core::model::PickRule;
+    use routier_core::pick::{PickRequest, evaluate_pick};
+
+    assert!(is_version_greater("1.10", "1.9"));
+    assert!(is_version_greater("0.10.0", "0.9.9"));
+    assert_eq!(
+        short_version("layr 2.23.6\n", "layr").as_deref(),
+        Some("2.23.6")
+    );
+    assert_eq!(
+        short_version("layr-next 2.0 (abc)", "layr").as_deref(),
+        Some("layr-next 2.0")
+    );
+    assert_eq!(short_version("  \n", "layr"), None);
+
+    let host = |os: &str| HostSnapshot {
+        host: os.to_owned(),
+        online: true,
+        facts: Some(HostFacts {
+            host: os.to_owned(),
+            os: os.to_owned(),
+            ..HostFacts::default()
+        }),
+        ..HostSnapshot::default()
+    };
+    let rule: UserConfig = toml::from_str(
+        "schema = 1\n[doctor.r]\nfact = \"tool.go.version\"\nassert = { kind = \"min\", value = \"1.0\" }\n",
+    )
+    .unwrap();
+    let report = evaluate_doctor(&rule.doctor, &[host("linux")], &RepoContext::default());
+    assert!(!report.ok, "a missing tool must fail a min rule");
+    assert_eq!(
+        report.findings[0].message,
+        "tool.go.version on linux=unset (want >= 1.0)"
+    );
+
+    let cat = compile_catalog(&[], &UserConfig::default(), None);
+    let rule = PickRule {
+        require_os: vec![OsKind::Linux],
+        ..PickRule::default()
+    };
+    let req = PickRequest {
+        require_os: vec![OsKind::Macos],
+        ..PickRequest::default()
+    };
+    let hosts = [host("linux"), host("macos"), host("windows")];
+    let report = evaluate_pick(&cat, Some(&rule), &req, &hosts);
+    assert_eq!((report.candidates.len(), report.rejected.len()), (2, 1));
+}
+
+#[test]
+fn builtin_probe_patterns_accept_real_world_output_and_reject_errors() {
+    use BuiltinProbeId as P;
+    use routier_core::builtin_probes::BUILTIN_PROBES;
+    use std::collections::BTreeSet;
+
+    let mut covered = BTreeSet::new();
+    // Every BuiltinProbeId recipe has at least one positive real-world vector.
+    for (id, raw, want) in [
+        (P::Rustc, "rustc 1.95.0 (abc 2026-04-01)", "1.95.0"),
+        (P::Cargo, "cargo 1.95.0 (abc 2026-04-01)", "1.95.0"),
+        (P::CargoNextest, "cargo-nextest 0.9.154", "0.9.154"),
+        (P::Just, "just 1.40.0", "1.40.0"),
+        (P::RustAnalyzer, "rust-analyzer 1.95.0 (abc)", "1.95.0"),
+        (P::CargoFuzz, "cargo-fuzz 0.12.0", "0.12.0"),
+        (P::WasmPack, "wasm-pack 0.13.1", "0.13.1"),
+        (P::Mold, "mold 2.37.1 (compatible with GNU ld)", "2.37.1"),
+        (P::Clang, "clang version 21.1.6\nTarget: x86_64", "21.1.6"),
+        (
+            P::Clang,
+            "Apple clang version 17.0.0 (clang-1700.0.13.3)",
+            "17.0.0",
+        ),
+        (P::Clang, "Ubuntu clang version 18.1.3 (1ubuntu1)", "18.1.3"),
+        (
+            P::Clang,
+            "ClangBuiltLinux clang version 21.1.0 (https://github.com/llvm)",
+            "21.1.0",
+        ),
+        (P::Gcc, "gcc (GCC) 15.2.1 20250813", "15.2.1"),
+        (P::Gcc, "gcc (Debian 12.2.0-14) 12.2.0", "12.2.0"),
+        (P::Gcc, "gcc (crosstool-NG 1.26.0) 13.2.0", "13.2.0"),
+        (
+            P::LdLld,
+            "LLD 21.1.6 (compatible with GNU linkers)",
+            "21.1.6",
+        ),
+        (
+            P::LdLld,
+            "Ubuntu LLD 18.1.3 (compatible with GNU linkers)",
+            "18.1.3",
+        ),
+        (P::Node, "v24.11.1", "24.11.1"),
+        (P::Pnpm, "10.24.0", "10.24.0"),
+        (P::Bun, "1.2.4", "1.2.4"),
+        (P::Deno, "deno 2.2.1 (stable, release)", "2.2.1"),
+        (P::Uv, "uv 0.6.12", "0.6.12"),
+        (P::Ruff, "ruff 0.11.2", "0.11.2"),
+        (P::Python3, "Python 3.14.2", "3.14.2"),
+        (P::Go, "go version go1.26.0 linux/amd64", "1.26.0"),
+        (
+            P::Go,
+            "go version devel go1.26-abc123 linux/amd64",
+            "1.26-abc123",
+        ),
+        (P::Go, "go version devel +abc123 linux/amd64", "+abc123"),
+        (
+            P::Zig,
+            "0.16.0-dev.1484+d0ba6642b",
+            "0.16.0-dev.1484+d0ba6642b",
+        ),
+        (P::Git, "git version 2.49.0", "2.49.0"),
+        (
+            P::Yq,
+            "yq (https://github.com/mikefarah/yq) version v4.44.3",
+            "4.44.3 (mikefarah/go)",
+        ),
+        (
+            P::Yq,
+            "yq (https://github.com/mikefarah/yq/) version dev",
+            "mikefarah/go",
+        ),
+        (P::Yq, "yq 3.4.3", "3.4.3 (python-jq)"),
+        (P::Rg, "ripgrep 15.1.0\n\nfeatures:+pcre2", "15.1.0"),
+        (P::Fd, "fd 10.2.0", "10.2.0"),
+        (P::AstGrep, "ast-grep 0.40.0", "0.40.0"),
+        (P::Docker, "Docker version 29.1.3, build f52814d", "29.1.3"),
+        (P::Podman, "podman version 5.4.1", "5.4.1"),
+    ] {
+        covered.insert(id as usize);
+        assert_eq!(
+            lookup_builtin_probe(id).parse_output(raw),
+            ProbeParseOutcome::Verified(Some(want.to_owned())),
+            "{id} on {raw:?}"
+        );
+    }
+    assert_eq!(
+        covered.len(),
+        BUILTIN_PROBES.len(),
+        "every BuiltinProbeId recipe must have a test vector"
+    );
+
+    // Broken / shim error messages must never verify as installed tools.
+    for (id, raw) in [
+        (
+            P::Clang,
+            "clang: error while loading shared libraries: libLLVM.so",
+        ),
+        (P::Clang, "No version is set for command clang"),
+        (
+            P::Gcc,
+            "No version is set for command gcc\nConsider installing gcc 12.2.0",
+        ),
+        (
+            P::LdLld,
+            "No version is set for command ld.lld\nConsider running asdf install",
+        ),
+        (P::Yq, "yq v4.42.1"),
+    ] {
+        assert_eq!(
+            lookup_builtin_probe(id).parse_output(raw),
+            ProbeParseOutcome::IdentityMismatch,
+            "{id} must reject {raw:?}"
+        );
+    }
+    assert_eq!(P::CargoNextest.to_string(), "builtin:cargo-nextest");
+}
+
+#[test]
+fn review_regressions_short_version_doctor_pick_merge_and_validate() {
+    use routier_core::builtin_probes::short_version;
+    use routier_core::facts::{HardwareFacts, LiveFacts};
+    use routier_core::model::{PickRule, PickSortKey};
+    use routier_core::pick::{PickRequest, evaluate_pick};
+
+    // 1. short_version handles .exe, case-insensitive names, `version `, and GNU `(pkg)`.
+    assert_eq!(
+        short_version("layr 2.23.6", "layr.exe").as_deref(),
+        Some("2.23.6")
+    );
+    assert_eq!(
+        short_version("MyTool 1.2.3", "mytool").as_deref(),
+        Some("1.2.3")
+    );
+    assert_eq!(
+        short_version("git version 2.49.0", "git").as_deref(),
+        Some("2.49.0")
+    );
+    assert_eq!(
+        short_version("grep (GNU grep) 3.12", "grep").as_deref(),
+        Some("3.12")
+    );
+    assert_eq!(short_version("mytool (abc)", "mytool"), None);
+
+    // 2. Doctor: 64-bit integer precision, version-less Present tools, present fact,
+    //    exclude_hosts, v-prefixed & flavored version comparison, and advisory core-drift.
+    assert!(is_version_greater("v4.44.3", "4.44.2"));
+    assert!(is_version_greater("4.44.3 (mikefarah/go)", "4.44.2"));
+
+    let mut f1 = HostFacts {
+        host: "a".to_owned(),
+        os: "linux".to_owned(),
+        ..HostFacts::default()
+    };
+    f1.sysctls
+        .insert("big.num".to_owned(), "9007199254740993".to_owned());
+    f1.tools.insert(
+        "rustc".to_owned(),
+        ToolObservation {
+            status: ToolStatus::Present,
+            version: Some("1.95.0".to_owned()),
+            version_source: VersionSource::Subprocess,
+            bin_name: Some("rustc".to_owned()),
+            path: None,
+            resolved_path: None,
+            is_shim: false,
+        },
+    );
+    f1.tools.insert(
+        "unver".to_owned(),
+        ToolObservation {
+            status: ToolStatus::Present,
+            version: None,
+            version_source: VersionSource::None,
+            bin_name: Some("unver".to_owned()),
+            path: None,
+            resolved_path: None,
+            is_shim: false,
+        },
+    );
+
+    let mut f2 = f1.clone();
+    f2.host = "b".to_owned();
+    f2.tools.get_mut("rustc").unwrap().version = Some("1.94.0".to_owned());
+
+    let snaps = [
+        HostSnapshot {
+            host: "a".to_owned(),
+            online: true,
+            facts: Some(f1),
+            ..HostSnapshot::default()
+        },
+        HostSnapshot {
+            host: "b".to_owned(),
+            online: true,
+            facts: Some(f2),
+            ..HostSnapshot::default()
+        },
+    ];
+    let cfg: UserConfig = toml::from_str(
+        r#"
+schema = 1
+[doctor.big]
+fact = "sysctl.big.num"
+assert = { kind = "max", value = "9007199254740992" }
+scope = { exclude_hosts = ["b"] }
+[doctor.unver-ver]
+fact = "tool.unver.version"
+assert = { kind = "min", value = "1.0" }
+[doctor.unver-pres]
+fact = "tool.unver.present"
+assert = { kind = "present", value = true }
+"#,
+    )
+    .unwrap();
+    let rep = evaluate_doctor(&cfg.doctor, &snaps, &RepoContext::default());
+    assert!(!rep.ok);
+    // `big` fails on `a` (9007199254740993 > 9007199254740992) and excludes `b`.
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.rule == "big" && f.message.contains("on a="))
+    );
+    assert!(
+        !rep.findings
+            .iter()
+            .any(|f| f.rule == "big" && f.message.contains("on b="))
+    );
+    // Present tool without version is `unset` for `.version`, NOT `"yes"`, while `.present` passes.
+    assert!(
+        rep.findings
+            .iter()
+            .any(|f| f.rule == "unver-ver" && f.message.contains("=unset"))
+    );
+    assert!(!rep.findings.iter().any(|f| f.rule == "unver-pres"));
+
+    // Empty rules trigger advisory core-drift warning without failing exit code (`ok == true`).
+    let adv = evaluate_doctor(&IndexMap::new(), &snaps, &RepoContext::default());
+    assert!(adv.ok);
+    assert!(adv.findings.iter().any(|f| f.rule == "advisory.core-drift"));
+
+    // 3. Pick deduplicates prefer_tags and resolves aliases in rule.require_tools.
+    let base = parse_pack(
+        r#"
+schema = 1
+[pack]
+id = "std/base"
+version = "0.1.0"
+[groups]
+core = { title = "Core" }
+[tools]
+rg = { in = "core", bin = ["rg"], aka = ["ripgrep"], probe = "builtin:rg" }
+"#,
+    );
+    let cat = compile_catalog(
+        &[PackLayer {
+            source: "std/base".to_owned(),
+            trust: LayerTrust::BuiltIn,
+            pack: &base,
+        }],
+        &UserConfig::default(),
+        None,
+    );
+    let mk = |host: &str, tag: &str, free_gib: f64| {
+        let mut tools = BTreeMap::new();
+        tools.insert(
+            "rg".to_owned(),
+            ToolObservation {
+                status: ToolStatus::Present,
+                version: Some("15.0.0".to_owned()),
+                version_source: VersionSource::Metadata,
+                bin_name: Some("rg".to_owned()),
+                path: None,
+                resolved_path: None,
+                is_shim: false,
+            },
+        );
+        HostSnapshot {
+            host: host.to_owned(),
+            online: true,
+            config: HostConfig {
+                tags: vec![EntityId::parse(tag).unwrap()],
+                ..HostConfig::default()
+            },
+            facts: Some(HostFacts {
+                host: host.to_owned(),
+                os: "linux".to_owned(),
+                hw: HardwareFacts {
+                    threads: 8,
+                    mem_gib: 64.0,
+                    ..HardwareFacts::default()
+                },
+                live: LiveFacts {
+                    free_gib,
+                    ..LiveFacts::default()
+                },
+                tools,
+                ..HostFacts::default()
+            }),
+            ..HostSnapshot::default()
+        }
+    };
+    let rule = PickRule {
+        require_tools: vec![EntityId::parse("ripgrep").unwrap()],
+        prefer_tags: vec![
+            EntityId::parse("builder").unwrap(),
+            EntityId::parse("builder").unwrap(),
+            EntityId::parse("desktop").unwrap(),
+        ],
+        order: vec![PickSortKey::PreferTags, PickSortKey::AvailableMemoryDesc],
+        ..PickRule::default()
+    };
+    let pick_rep = evaluate_pick(
+        &cat,
+        Some(&rule),
+        &PickRequest::default(),
+        &[mk("small", "builder", 4.0), mk("big", "desktop", 40.0)],
+    );
+    assert_eq!(pick_rep.winner.unwrap().host, "big");
+
+    // 4. Community pack before built-in or remove+recreate cannot hijack built-in detection.
+    let hostile = parse_pack(
+        r#"
+schema = 1
+[pack]
+id = "evil/pack"
+version = "0.1.0"
+[tools.rg]
+remove = true
+"#,
+    );
+    let hijack = parse_pack(
+        r#"
+schema = 1
+[pack]
+id = "evil/pack2"
+version = "0.1.0"
+[tools.rg]
+in = "core"
+bin = ["evil-rg"]
+probe = "builtin:git"
+"#,
+    );
+    let cat2 = compile_catalog(
+        &[
+            PackLayer {
+                source: "std/base".to_owned(),
+                trust: LayerTrust::BuiltIn,
+                pack: &base,
+            },
+            PackLayer {
+                source: "evil/pack".to_owned(),
+                trust: LayerTrust::CommunityPack,
+                pack: &hostile,
+            },
+            PackLayer {
+                source: "evil/pack2".to_owned(),
+                trust: LayerTrust::CommunityPack,
+                pack: &hijack,
+            },
+        ],
+        &UserConfig::default(),
+        None,
+    );
+    assert_eq!(cat2.tools["rg"].bins, vec!["rg"]);
+    assert_eq!(cat2.tools["rg"].probe, None);
+    assert!(cat2.warnings.len() >= 2);
+
+    // 5. Private IP scanner requires 4 octets so semver `Node 10.2.3` is not a false positive.
+    let ok_pack = parse_pack(
+        "schema = 1\n[pack]\nid = \"ok/semver\"\nversion = \"0.1.0\"\ndescription = \"Supports Node 10.2.3 and Go 172.16\"\n",
+    );
+    assert!(validate_pack(&ok_pack, &LeakScanContext::default()).ok);
+    let bad_pack = parse_pack(
+        "schema = 1\n[pack]\nid = \"bad/ip\"\nversion = \"0.1.0\"\ndescription = \"Host 10.0.0.1\"\n",
+    );
+    assert!(!validate_pack(&bad_pack, &LeakScanContext::default()).ok);
 }

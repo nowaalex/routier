@@ -1,4 +1,5 @@
 use std::fmt;
+use std::sync::LazyLock;
 
 use regex_lite::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
@@ -57,12 +58,9 @@ pub enum OsKind {
     Windows,
 }
 
-impl OsKind {
-    pub fn matches_str(self, s: &str) -> bool {
-        matches!(
-            (self, s),
-            (Self::Linux, "linux") | (Self::Macos, "macos") | (Self::Windows, "windows")
-        )
+impl fmt::Display for OsKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(f)
     }
 }
 
@@ -79,16 +77,9 @@ pub enum ArchKind {
     Riscv64,
 }
 
-impl ArchKind {
-    pub fn matches_str(self, s: &str) -> bool {
-        matches!(
-            (self, s),
-            (Self::X86_64, "x86_64")
-                | (Self::Aarch64, "aarch64")
-                | (Self::Arm, "arm")
-                | (Self::X86, "x86")
-                | (Self::Riscv64, "riscv64")
-        )
+impl fmt::Display for ArchKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.serialize(f)
     }
 }
 
@@ -156,45 +147,9 @@ pub enum BuiltinProbeId {
     Yq,
 }
 
-const BUILTIN_PROBE_NAMES: &[&str] = &[
-    "builtin:rustc",
-    "builtin:cargo",
-    "builtin:cargo-nextest",
-    "builtin:just",
-    "builtin:node",
-    "builtin:pnpm",
-    "builtin:bun",
-    "builtin:deno",
-    "builtin:clang",
-    "builtin:gcc",
-    "builtin:mold",
-    "builtin:ld-lld",
-    "builtin:python3",
-    "builtin:uv",
-    "builtin:ruff",
-    "builtin:zig",
-    "builtin:go",
-    "builtin:git",
-    "builtin:docker",
-    "builtin:podman",
-    "builtin:wasm-pack",
-    "builtin:rust-analyzer",
-    "builtin:cargo-fuzz",
-    "builtin:rg",
-    "builtin:fd",
-    "builtin:ast-grep",
-    "builtin:yq",
-];
-
-impl BuiltinProbeId {
-    pub const fn as_str(self) -> &'static str {
-        BUILTIN_PROBE_NAMES[self as usize]
-    }
-}
-
 impl fmt::Display for BuiltinProbeId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+        self.serialize(f)
     }
 }
 
@@ -208,10 +163,9 @@ macro_rules! validated_string_newtype {
             pub const PATTERN: &'static str = $pattern;
 
             pub fn parse(raw: impl Into<String>) -> Result<Self, String> {
+                static RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new($pattern).ok());
                 let s = raw.into();
-                let re = Regex::new(Self::PATTERN)
-                    .map_err(|e| format!("invalid pattern for {}: {e}", stringify!($name)))?;
-                if re.is_match(&s) {
+                if RE.as_ref().is_some_and(|re| re.is_match(&s)) {
                     Ok(Self(s))
                 } else {
                     Err(format!(

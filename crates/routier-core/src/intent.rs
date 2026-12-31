@@ -3,8 +3,8 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 use crate::CoreError;
-use crate::facts::{HostFacts, RepoContext, ToolObservation, matches_when};
-use crate::merge::{CompiledCatalog, ResolvedIntent};
+use crate::facts::{HostFacts, RepoContext, matches_when};
+use crate::merge::{CompiledCatalog, ResolvedIntent, ResolvedNote};
 
 /// Resolved intent view evaluated against a specific host's facts and repo context.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -13,7 +13,7 @@ pub struct EvaluatedIntent {
     pub title: String,
     pub available_here: Vec<String>,
     pub picks: Vec<EvaluatedPick>,
-    pub notes: Vec<EvaluatedNote>,
+    pub notes: Vec<ResolvedNote>,
     /// Picks defined in the intent that are NOT installed locally (optional peer hints).
     pub missing_with_peers: Vec<MissingPickHint>,
 }
@@ -26,15 +26,6 @@ pub struct EvaluatedPick {
     pub version: Option<String>,
     pub reason: String,
     pub run: Vec<String>,
-    pub source: String,
-    pub third_party: bool,
-}
-
-/// Note/caveat rendered for an intent.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct EvaluatedNote {
-    pub id: String,
-    pub text: String,
     pub source: String,
     pub third_party: bool,
 }
@@ -150,9 +141,7 @@ pub fn evaluate_intent(
         {
             continue;
         }
-        if let Some(obs) = local.tools.get(&pick.tool_id)
-            && obs.is_available()
-        {
+        if let Some(obs) = local.tool(&pick.tool_id) {
             available_here.push(pick.tool_id.clone());
             picks.push(EvaluatedPick {
                 tool_id: pick.tool_id.clone(),
@@ -166,13 +155,7 @@ pub fn evaluate_intent(
         } else {
             let peer_hosts: Vec<String> = peers
                 .iter()
-                .filter(|(h, pf)| {
-                    *h != &local.host
-                        && pf
-                            .tools
-                            .get(&pick.tool_id)
-                            .is_some_and(ToolObservation::is_available)
-                })
+                .filter(|(h, pf)| *h != &local.host && pf.has(&pick.tool_id))
                 .map(|(h, _)| h.clone())
                 .collect();
             if !peer_hosts.is_empty() {
@@ -184,23 +167,12 @@ pub fn evaluate_intent(
         }
     }
 
-    let notes = intent
-        .notes
-        .values()
-        .map(|n| EvaluatedNote {
-            id: n.id.clone(),
-            text: n.text.clone(),
-            source: n.source.clone(),
-            third_party: n.third_party,
-        })
-        .collect();
-
     EvaluatedIntent {
         id: intent.id.clone(),
         title: intent.title.clone(),
         available_here,
         picks,
-        notes,
+        notes: intent.notes.values().cloned().collect(),
         missing_with_peers,
     }
 }

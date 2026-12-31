@@ -93,7 +93,7 @@ routier bootstrap <host> --copy-config
 | `routier pack list\|check [file]` | List active packs or validate & leak-scan a shareable pack (`validate` alias) |
 | `routier trust [path]` | Approve or revoke a repo-local `.routier.toml` by SHA-256 digest |
 | `routier setup [--discover\|--check]` | One-command onboarding: starter config (with SSH/Tailscale discovery) + agent skills |
-| `routier bootstrap <host>\|--all` (alias: `upgrade`) | Install/upgrade `routier` on remote SSH peer(s), register them in config, and optionally `--copy-config` |
+| `routier bootstrap <host>\|--all` (alias: `upgrade`) | Install/upgrade `routier` on remote SSH peer(s), register them in config, and optionally `--copy-config` (syncs config, local packs, and skills) or `--sync-skills` |
 | `routier skill install\|check\|print` | Auto-detect installed coding agents and install/check tailored `SKILL.md` (`--agent auto`) |
 
 Pass `--json` to any read command for machine-readable output, `--fresh` to bypass caches, or `--offline` to skip SSH.

@@ -1,9 +1,12 @@
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use crate::config::home_dir;
+use routier_core::doctor::is_version_greater;
+
+use crate::config::{home_dir, list_dir};
 use crate::probe::path_index::cargo_home_dir;
+use crate::trust::canonicalize;
 
 /// Zero-spawn package metadata index mapping binary/package names to installed versions.
 ///
@@ -15,125 +18,118 @@ use crate::probe::path_index::cargo_home_dir;
 /// - Windows Scoop (`~/scoop/apps/*/current/manifest.json`)
 #[derive(Debug, Default)]
 pub struct MetadataVersions {
+    cargo_home: Option<PathBuf>,
     /// Executable name -> version (from Cargo `.crates2.json`).
     cargo_bins: HashMap<String, String>,
-    /// Package name -> version (from OS package manager DBs).
-    packages: HashMap<String, String>,
+    /// Package name -> version (from Linux system package managers: pacman/dpkg).
+    system_packages: HashMap<String, String>,
+    /// Package name -> version (from Homebrew Cellar).
+    brew_packages: HashMap<String, String>,
+    scoop_apps: Option<PathBuf>,
+    /// App name -> version (from Windows Scoop).
+    scoop_packages: HashMap<String, String>,
 }
 
 impl MetadataVersions {
     pub fn load() -> Self {
         let mut out = Self::default();
         if let Some(cargo) = cargo_home_dir() {
-            out.load_cargo(&cargo);
+            if let Ok(raw) = fs::read_to_string(cargo.join(".crates2.json")) {
+                out.cargo_bins = parse_cargo_crates2(&raw);
+            }
+            out.cargo_home = Some(canonicalize(&cargo));
         }
-        if let Some(home) = home_dir() {
-            #[cfg(windows)]
-            out.load_scoop(&home);
-            let _ = home;
-        }
-        #[cfg(target_os = "linux")]
-        {
-            out.load_pacman();
-            out.load_dpkg();
-        }
-        #[cfg(any(target_os = "macos", target_os = "linux"))]
-        {
+        if cfg!(windows) {
+            out.load_scoop();
+        } else {
+            for (dir, _) in list_dir(Path::new("/var/lib/pacman/local")) {
+                if let Some((pkg, ver)) = parse_pacman_dirname(&dir) {
+                    out.system_packages.insert(pkg.to_owned(), ver);
+                }
+            }
+            if let Ok(raw) = fs::read_to_string("/var/lib/dpkg/status") {
+                out.system_packages.extend(parse_dpkg_status(&raw));
+            }
             out.load_homebrew();
         }
         out
     }
 
-    /// Look up a version without spawning any subprocess.
-    pub fn lookup(&self, bin_name: &str, pkg_hints: &[&str]) -> Option<String> {
-        if let Some(v) = self.cargo_bins.get(bin_name) {
-            return Some(v.clone());
-        }
-        for hint in pkg_hints {
-            if let Some(v) = self.packages.get(*hint) {
-                return Some(v.clone());
-            }
-        }
-        self.packages.get(bin_name).cloned()
-    }
-
-    fn load_cargo(&mut self, cargo_home: &Path) {
-        let path = cargo_home.join(".crates2.json");
-        let Ok(raw) = fs::read_to_string(path) else {
-            return;
+    /// Look up a version without spawning any subprocess, gated by `resolved_path`
+    /// ownership so unrelated shims or virtualenvs never inherit distro/brew versions.
+    pub fn lookup(
+        &self,
+        resolved_path: &Path,
+        bin_name: &str,
+        pkg_hints: &[&str],
+    ) -> Option<String> {
+        let find_pkg = |map: &HashMap<String, String>| {
+            pkg_hints
+                .iter()
+                .copied()
+                .chain([bin_name])
+                .find_map(|p| map.get(p))
+                .cloned()
         };
-        self.cargo_bins.extend(parse_cargo_crates2(&raw));
-    }
-
-    #[cfg(target_os = "linux")]
-    fn load_pacman(&mut self) {
-        let db = Path::new("/var/lib/pacman/local");
-        let Ok(entries) = fs::read_dir(db) else {
-            return;
-        };
-        for entry in entries.flatten() {
-            let name = entry.file_name();
-            let Some(s) = name.to_str() else { continue };
-            if let Some((pkg, ver)) = parse_pacman_dirname(s) {
-                self.packages.insert(pkg.to_owned(), ver);
-            }
+        if self
+            .cargo_home
+            .as_ref()
+            .is_some_and(|c| resolved_path.starts_with(c))
+        {
+            return self.cargo_bins.get(bin_name).cloned();
         }
-    }
-
-    #[cfg(target_os = "linux")]
-    fn load_dpkg(&mut self) {
-        let Ok(raw) = fs::read_to_string("/var/lib/dpkg/status") else {
-            return;
-        };
-        for (pkg, ver) in parse_dpkg_status(&raw) {
-            self.packages.entry(pkg).or_insert(ver);
+        if self
+            .scoop_apps
+            .as_ref()
+            .is_some_and(|s| resolved_path.starts_with(s))
+        {
+            return find_pkg(&self.scoop_packages);
         }
+        if resolved_path.starts_with("/opt/homebrew") || resolved_path.starts_with("/usr/local") {
+            return find_pkg(&self.brew_packages);
+        }
+        if (resolved_path.starts_with("/usr")
+            || resolved_path.starts_with("/bin")
+            || resolved_path.starts_with("/sbin"))
+            && !resolved_path.starts_with("/usr/local")
+        {
+            return find_pkg(&self.system_packages);
+        }
+        None
     }
 
-    #[cfg(any(target_os = "macos", target_os = "linux"))]
     fn load_homebrew(&mut self) {
         for cellar in ["/opt/homebrew/Cellar", "/usr/local/Cellar"] {
-            let Ok(pkgs) = fs::read_dir(cellar) else {
-                continue;
-            };
-            for pkg_entry in pkgs.flatten() {
-                let Some(pkg_name) = pkg_entry.file_name().to_str().map(str::to_owned) else {
-                    continue;
-                };
-                let Ok(vers) = fs::read_dir(pkg_entry.path()) else {
-                    continue;
-                };
-                let mut names: Vec<String> = vers
-                    .flatten()
-                    .filter_map(|e| e.file_name().to_str().map(str::to_owned))
-                    .collect();
-                names.sort();
-                if let Some(latest) = names.pop() {
-                    let clean = clean_homebrew_version(&latest);
-                    self.packages.entry(pkg_name).or_insert(clean);
+            for (pkg, path) in list_dir(Path::new(cellar)) {
+                let mut latest: Option<String> = None;
+                for (ver_dir, _) in list_dir(&path) {
+                    let clean = clean_homebrew_version(&ver_dir);
+                    if latest
+                        .as_deref()
+                        .is_none_or(|cur| is_version_greater(&clean, cur))
+                    {
+                        latest = Some(clean);
+                    }
+                }
+                if let Some(version) = latest {
+                    self.brew_packages.entry(pkg).or_insert(version);
                 }
             }
         }
     }
 
-    #[cfg(windows)]
-    fn load_scoop(&mut self, home: &Path) {
-        let apps = home.join("scoop").join("apps");
-        let Ok(entries) = fs::read_dir(apps) else {
+    fn load_scoop(&mut self) {
+        let Some(home) = home_dir() else {
             return;
         };
-        for entry in entries.flatten() {
-            let Some(app_name) = entry.file_name().to_str().map(str::to_owned) else {
-                continue;
-            };
-            let manifest = entry.path().join("current").join("manifest.json");
-            let Ok(raw) = fs::read_to_string(manifest) else {
-                continue;
-            };
-            if let Some(v) = parse_scoop_manifest(&raw) {
-                self.packages.entry(app_name).or_insert(v);
+        let apps = home.join("scoop/apps");
+        for (app, path) in list_dir(&apps) {
+            let manifest = fs::read_to_string(path.join("current/manifest.json"));
+            if let Some(v) = manifest.ok().and_then(|raw| parse_scoop_manifest(&raw)) {
+                self.scoop_packages.insert(app, v);
             }
         }
+        self.scoop_apps = Some(canonicalize(&apps));
     }
 }
 
@@ -189,31 +185,20 @@ pub fn parse_pacman_dirname(dirname: &str) -> Option<(&str, String)> {
 /// Parse Debian/Ubuntu `/var/lib/dpkg/status` stanzas into `(package -> version)` pairs.
 pub fn parse_dpkg_status(raw: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let mut pkg: Option<&str> = None;
-    let mut installed = false;
-    let mut ver: Option<&str> = None;
-
-    let flush = |pkg: &mut Option<&str>,
-                 installed: &mut bool,
-                 ver: &mut Option<&str>,
-                 out: &mut HashMap<String, String>| {
+    let (mut pkg, mut installed, mut ver) = (None, false, None);
+    let mut flush = |pkg: &mut Option<&str>, installed: &mut bool, ver: &mut Option<&str>| {
         if *installed && let (Some(p), Some(v)) = (*pkg, *ver) {
             let clean = strip_distro_epoch_and_rel(v);
             if !p.is_empty() && !clean.is_empty() {
                 out.entry(p.to_owned()).or_insert(clean);
             }
         }
-        *pkg = None;
-        *installed = false;
-        *ver = None;
+        (*pkg, *installed, *ver) = (None, false, None);
     };
-
     for line in raw.lines() {
         if line.trim().is_empty() {
-            flush(&mut pkg, &mut installed, &mut ver, &mut out);
-            continue;
-        }
-        if let Some(p) = line.strip_prefix("Package: ") {
+            flush(&mut pkg, &mut installed, &mut ver);
+        } else if let Some(p) = line.strip_prefix("Package: ") {
             pkg = Some(p.trim());
         } else if let Some(st) = line.strip_prefix("Status: ") {
             installed = st.contains("install ok installed");
@@ -221,7 +206,7 @@ pub fn parse_dpkg_status(raw: &str) -> HashMap<String, String> {
             ver = Some(v.trim());
         }
     }
-    flush(&mut pkg, &mut installed, &mut ver, &mut out);
+    flush(&mut pkg, &mut installed, &mut ver);
     out
 }
 

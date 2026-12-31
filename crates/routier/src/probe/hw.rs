@@ -6,10 +6,7 @@ use sysinfo::{CpuRefreshKind, Gpus, MemoryRefreshKind, RefreshKind, System};
 
 use routier_core::facts::{GpuInfo, GpuMemoryKind, HardwareFacts, LiveFacts, PowerState};
 
-use crate::cache::{
-    CACHE_FORMAT_VERSION, CachePaths, GpuCache, now_unix, read_json_best_effort,
-    write_cache_best_effort,
-};
+use crate::cache::{CachePaths, GpuCache, is_fresh, load_cache, now_unix, write_cache_best_effort};
 use crate::trust::sha256_short;
 
 const GPU_CACHE_TTL_SECS: u64 = 6 * 3600;
@@ -29,7 +26,10 @@ pub fn machine_id(host: &str) -> String {
             }
         }
     }
-    sha256_short(format!("{host}:{}:{}", std::env::consts::OS, std::env::consts::ARCH).as_bytes())
+    sha256_short(
+        format!("{host}:{}:{}", std::env::consts::OS, std::env::consts::ARCH).as_bytes(),
+        12,
+    )
 }
 
 pub fn is_wsl() -> bool {
@@ -49,27 +49,23 @@ pub fn is_wsl() -> bool {
 }
 
 pub fn detect_env_tags(wsl: bool) -> Vec<String> {
-    let mut tags = Vec::new();
     let has = |k: &str| std::env::var_os(k).is_some();
-    if wsl {
-        tags.push("wsl2".to_owned());
-    }
-    if Path::new("/.dockerenv").exists()
-        || Path::new("/run/.containerenv").exists()
-        || has("container")
-    {
-        tags.push("container".to_owned());
-    }
-    if has("IN_NIX_SHELL") {
-        tags.push("nix-shell".to_owned());
-    }
-    if has("SSH_CONNECTION") {
-        tags.push("ssh".to_owned());
-    }
-    if has("REMOTE_CONTAINERS") || has("CODESPACES") {
-        tags.push("devcontainer".to_owned());
-    }
-    tags
+    let exists = |p: &str| Path::new(p).exists();
+    let container = exists("/.dockerenv") || exists("/run/.containerenv") || has("container");
+    [
+        (wsl, "wsl2"),
+        (container, "container"),
+        (has("IN_NIX_SHELL"), "nix-shell"),
+        (has("SSH_CONNECTION"), "ssh"),
+        (
+            has("REMOTE_CONTAINERS") || has("CODESPACES"),
+            "devcontainer",
+        ),
+    ]
+    .into_iter()
+    .filter(|(on, _)| *on)
+    .map(|(_, tag)| tag.to_owned())
+    .collect()
 }
 
 pub fn collect_hw_and_live(
@@ -77,71 +73,46 @@ pub fn collect_hw_and_live(
     machine_id: &str,
     fresh: bool,
 ) -> (HardwareFacts, LiveFacts) {
-    let (cpu, sys_cpus, total_b, avail_b) = match System::new_with_specifics(
+    let sys = System::new_with_specifics(
         RefreshKind::nothing()
             .with_cpu(CpuRefreshKind::nothing())
             .with_memory(MemoryRefreshKind::nothing().with_ram()),
-    ) {
-        Ok(mut sys) => {
-            sys.refresh_cpu_list(CpuRefreshKind::nothing());
-            sys.refresh_memory_specifics(MemoryRefreshKind::nothing().with_ram());
-            let brand = sys
-                .cpus()
-                .first()
-                .map(|c| c.brand().trim().to_owned())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| std::env::consts::ARCH.to_owned());
-            (
-                brand,
-                sys.cpus().len().max(1),
-                sys.total_memory(),
-                sys.available_memory(),
-            )
-        }
-        Err(_) => (std::env::consts::ARCH.to_owned(), 1, 0, 0),
-    };
-    let threads =
-        std::thread::available_parallelism().map_or(sys_cpus, std::num::NonZeroUsize::get);
+    )
+    .ok();
+    let sys = sys.as_ref();
+    let brand = sys.and_then(|s| Some(s.cpus().first()?.brand().trim()));
+    let cpus = sys.map_or(1, |s| s.cpus().len().max(1));
     let gib = |b: u64| ((b as f64 / 1_073_741_824.0) * 10.0).round() / 10.0;
     let hw = HardwareFacts {
-        cpu,
-        threads,
-        march: detect_march(),
-        mem_gib: gib(total_b),
+        cpu: (brand.filter(|b| !b.is_empty()))
+            .unwrap_or(std::env::consts::ARCH)
+            .to_owned(),
+        threads: std::thread::available_parallelism().map_or(cpus, std::num::NonZeroUsize::get),
+        march: detect_march().to_owned(),
+        mem_gib: gib(sys.map_or(0, System::total_memory)),
         gpus: collect_gpus_cached(cache, machine_id, fresh),
     };
+    let load = System::load_average().ok();
     let live = LiveFacts {
-        load_1m: System::load_average()
-            .ok()
-            .map(|la| (la.one * 100.0).round() / 100.0),
-        free_gib: gib(avail_b),
+        load_1m: load.map(|la| (la.one * 100.0).round() / 100.0),
+        free_gib: gib(sys.map_or(0, System::available_memory)),
         power: probe_power(),
     };
     (hw, live)
 }
 
 fn collect_gpus_cached(cache: &CachePaths, machine_id: &str, fresh: bool) -> Vec<GpuInfo> {
-    let path = cache.gpu(machine_id);
+    let path = cache.file("gpu", machine_id);
     let now = now_unix();
-    if !fresh
-        && let Some(c) = read_json_best_effort::<GpuCache>(&path)
-        && c.format == CACHE_FORMAT_VERSION
-        && c.machine_id == machine_id
-        && now.saturating_sub(c.collected_at) < GPU_CACHE_TTL_SECS
-    {
-        return c.gpus;
-    }
-    let gpus = probe_gpus_native();
-    write_cache_best_effort(
-        &path,
-        &GpuCache {
-            format: CACHE_FORMAT_VERSION,
-            machine_id: machine_id.to_owned(),
-            gpus: gpus.clone(),
+    let mut cached: GpuCache = load_cache(&path, fresh);
+    if !is_fresh(cached.collected_at, now, GPU_CACHE_TTL_SECS) {
+        cached = GpuCache {
+            gpus: probe_gpus_native(),
             collected_at: now,
-        },
-    );
-    gpus
+        };
+        write_cache_best_effort(&path, &cached);
+    }
+    cached.gpus
 }
 
 fn probe_gpus_native() -> Vec<GpuInfo> {
@@ -223,28 +194,24 @@ fn probe_power() -> PowerState {
     }
 }
 
-fn detect_march() -> String {
+fn detect_march() -> &'static str {
     #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
     {
-        if std::arch::is_x86_feature_detected!("avx512f")
-            && std::arch::is_x86_feature_detected!("avx512bw")
-            && std::arch::is_x86_feature_detected!("avx512vl")
+        if is_x86_feature_detected!("avx512f")
+            && is_x86_feature_detected!("avx512bw")
+            && is_x86_feature_detected!("avx512vl")
         {
-            return "x86_64-v4".to_owned();
+            return "x86_64-v4";
         }
-        if std::arch::is_x86_feature_detected!("avx2")
-            && std::arch::is_x86_feature_detected!("bmi2")
-            && std::arch::is_x86_feature_detected!("fma")
+        if is_x86_feature_detected!("avx2")
+            && is_x86_feature_detected!("bmi2")
+            && is_x86_feature_detected!("fma")
         {
-            return "x86_64-v3".to_owned();
+            return "x86_64-v3";
         }
-        if std::arch::is_x86_feature_detected!("sse4.2")
-            && std::arch::is_x86_feature_detected!("popcnt")
-        {
-            return "x86_64-v2".to_owned();
+        if is_x86_feature_detected!("sse4.2") && is_x86_feature_detected!("popcnt") {
+            return "x86_64-v2";
         }
-        "x86_64".to_owned()
     }
-    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
-    std::env::consts::ARCH.to_owned()
+    std::env::consts::ARCH
 }

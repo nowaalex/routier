@@ -10,10 +10,9 @@ use routier_core::model::CustomProbeSpec;
 use routier_core::types::EntityId;
 
 use crate::cache::{
-    CACHE_FORMAT_VERSION, CachePaths, CachedProbeEntry, ProbeTtlCache, now_unix,
-    read_json_best_effort, write_cache_best_effort,
+    CachePaths, CachedProbe, is_fresh, load_cache, now_unix, write_cache_best_effort,
 };
-use crate::config::home_dir;
+use crate::config::{expand_tilde, list_dir};
 use crate::probe::exec::run_supervised;
 use crate::probe::path_index::PathIndex;
 use crate::trust::sha256_short;
@@ -28,17 +27,8 @@ pub fn evaluate_custom_probes(
     machine_id: &str,
     fresh: bool,
 ) -> BTreeMap<String, String> {
-    if specs.is_empty() {
-        return BTreeMap::new();
-    }
-    let cache_path = cache.probes(machine_id);
-    let mut ttl_cache = if fresh {
-        ProbeTtlCache::default()
-    } else {
-        read_json_best_effort::<ProbeTtlCache>(&cache_path)
-            .filter(|c| c.format == CACHE_FORMAT_VERSION)
-            .unwrap_or_default()
-    };
+    let cache_path = cache.file("probes", machine_id);
+    let mut ttl_cache: BTreeMap<String, CachedProbe> = load_cache(&cache_path, fresh);
     let (now, mut dirty, mut out) = (now_unix(), false, BTreeMap::new());
 
     for (name_id, spec) in specs {
@@ -50,23 +40,19 @@ pub fn evaluate_custom_probes(
             CustomProbeSpec::Command { ttl_secs, .. } => ttl_secs.unwrap_or(15),
             _ => 0,
         };
-        if !fresh
-            && ttl > 0
-            && let Some(c) = ttl_cache.entries.get(name)
-            && now.saturating_sub(c.checked_at) < ttl
+        if let Some(c) = ttl_cache.get(name)
+            && is_fresh(c.checked_at, now, ttl)
         {
             out.insert(name.to_owned(), c.value.clone());
             continue;
         }
         let value = run_single_probe(spec, path_index);
         if ttl > 0 {
-            ttl_cache.entries.insert(
-                name.to_owned(),
-                CachedProbeEntry {
-                    value: value.clone(),
-                    checked_at: now,
-                },
-            );
+            let entry = CachedProbe {
+                value: value.clone(),
+                checked_at: now,
+            };
+            ttl_cache.insert(name.to_owned(), entry);
             dirty = true;
         }
         out.insert(name.to_owned(), value);
@@ -92,8 +78,10 @@ fn run_single_probe(spec: &CustomProbeSpec, path_index: &PathIndex) -> String {
             };
             let prog_path = if Path::new(prog_name).is_absolute() {
                 PathBuf::from(prog_name)
-            } else if let Some(f) = path_index.find_any(std::slice::from_ref(prog_name)) {
-                f.path.clone()
+            } else if let Some(f) = path_index.find_any(std::slice::from_ref(prog_name))
+                && !f.is_unsafe_to_run()
+            {
+                f.path
             } else {
                 return fallback;
             };
@@ -102,7 +90,6 @@ fn run_single_probe(spec: &CustomProbeSpec, path_index: &PathIndex) -> String {
                 &prog_path,
                 &args,
                 Duration::from_millis(timeout_ms.unwrap_or(2000)),
-                true,
             ) else {
                 return fallback;
             };
@@ -140,7 +127,7 @@ fn run_single_probe(spec: &CustomProbeSpec, path_index: &PathIndex) -> String {
             .to_owned()
         }
         CustomProbeSpec::FileHash { path, .. } => {
-            fs::read(expand_home(path)).map_or_else(|_| String::new(), |b| sha256_short(&b))
+            fs::read(expand_home(path)).map_or_else(|_| String::new(), |b| sha256_short(&b, 12))
         }
         CustomProbeSpec::Env { var, .. } => {
             std::env::var(var).unwrap_or_default().trim().to_owned()
@@ -152,21 +139,16 @@ fn run_single_probe(spec: &CustomProbeSpec, path_index: &PathIndex) -> String {
             default,
             ..
         } => {
-            let fallback = default.clone().unwrap_or_else(|| "none".to_owned());
-            let Ok(rd) = fs::read_dir(expand_home(path)) else {
-                return fallback;
+            let revision = |n: &String| -> u64 {
+                let suffix = n.rsplit_once('-');
+                suffix.and_then(|(_, num)| num.parse().ok()).unwrap_or(0)
             };
-            let mut names: Vec<String> = rd
-                .flatten()
-                .filter_map(|e| e.file_name().to_str().map(str::to_owned))
+            let names = list_dir(&expand_home(path)).map(|(name, _)| name);
+            names
                 .filter(|n| n.starts_with(prefix.as_str()))
-                .collect();
-            names.sort_by_key(|n| {
-                n.rsplit_once('-')
-                    .and_then(|(_, num)| num.parse::<u64>().ok())
-                    .unwrap_or(0)
-            });
-            names.pop().unwrap_or(fallback)
+                .max_by_key(revision)
+                .or_else(|| default.clone())
+                .unwrap_or_else(|| "none".to_owned())
         }
     }
 }
@@ -185,7 +167,6 @@ pub fn read_sysctl(key: &str) -> Option<String> {
             Path::new("/usr/sbin/sysctl"),
             &["-n", key],
             Duration::from_millis(1000),
-            false,
         )
         .filter(|r| r.success)
         .map(|r| r.stdout.trim().to_owned())
@@ -198,8 +179,5 @@ pub fn read_sysctl(key: &str) -> Option<String> {
 }
 
 fn expand_home(raw: &str) -> PathBuf {
-    raw.strip_prefix("~/")
-        .or_else(|| raw.strip_prefix("~\\"))
-        .and_then(|rest| home_dir().map(|h| h.join(rest)))
-        .unwrap_or_else(|| PathBuf::from(raw))
+    expand_tilde(raw, Path::new(""))
 }

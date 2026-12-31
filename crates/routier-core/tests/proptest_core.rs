@@ -11,13 +11,14 @@ use proptest::prelude::*;
 use regex_lite::Regex;
 
 use routier_core::builtin_probes::{BUILTIN_PROBES, lookup_builtin_probe};
-use routier_core::doctor::{HostDoctorSnapshot, evaluate_doctor};
+use routier_core::doctor::evaluate_doctor;
 use routier_core::facts::{HostFacts, RepoContext};
 use routier_core::merge::{LayerTrust, PackLayer, ResolvedToolProbe, compile_catalog};
 use routier_core::model::{
-    DoctorAssert, DoctorRule, DoctorSeverity, GroupSpec, HostConfig, NoteSpec, PackFile, PackMeta,
+    DoctorAssert, DoctorRule, DoctorSeverity, GroupSpec, NoteSpec, PackFile, PackMeta,
     PackToolSpec, RepoConfig, UserConfig, UserToolSpec,
 };
+use routier_core::snapshot::HostSnapshot;
 use routier_core::types::{BinName, BuiltinProbeId, EntityId, FactKey, HostId, PackId, SchemaV1};
 use routier_core::wire::{PROTOCOL_VERSION, RpcResponse, decode_response, encode_response};
 
@@ -161,16 +162,9 @@ fn build_pack(pack_id: &str, g_acts: &[GroupAction], t_acts: &[ToolAction]) -> P
 fn all_builtin_probe_recipes_have_valid_regexes_and_bijective_lookup() {
     for recipe in BUILTIN_PROBES {
         assert_eq!(lookup_builtin_probe(recipe.id).id, recipe.id);
-        if let Some(id_re) = recipe.identity_regex {
-            assert!(
-                Regex::new(id_re).is_ok(),
-                "invalid identity_regex on {}",
-                recipe.id
-            );
-        }
         assert!(
-            Regex::new(recipe.version_regex).is_ok(),
-            "invalid version_regex on {}",
+            Regex::new(recipe.pattern).is_ok(),
+            "invalid pattern on {}",
             recipe.id
         );
     }
@@ -442,8 +436,8 @@ proptest! {
         let report = evaluate_doctor(
             &rules,
             &[
-                HostDoctorSnapshot { host: "h1".to_owned(), online: true, facts: Some(f1), config: HostConfig::default() },
-                HostDoctorSnapshot { host: "h2".to_owned(), online: true, facts: Some(f2), config: HostConfig::default() },
+                HostSnapshot { host: "h1".to_owned(), online: true, facts: Some(f1), ..HostSnapshot::default() },
+                HostSnapshot { host: "h2".to_owned(), online: true, facts: Some(f2), ..HostSnapshot::default() },
             ],
             &RepoContext::default(),
         );

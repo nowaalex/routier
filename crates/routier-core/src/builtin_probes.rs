@@ -11,9 +11,9 @@ use BuiltinProbeId::{
 pub struct BuiltinProbeRecipe {
     pub id: BuiltinProbeId,
     pub args: &'static [&'static str],
-    pub capture_stderr: bool,
-    pub identity_regex: Option<&'static str>,
-    pub version_regex: &'static str,
+    /// Identity check and version capture (group 1) in one: no match means a different program.
+    pub pattern: &'static str,
+    /// OS package names that differ from the executable name.
     pub pkg_names: &'static [&'static str],
 }
 
@@ -26,78 +26,90 @@ pub enum ProbeParseOutcome {
 impl BuiltinProbeRecipe {
     pub fn parse_output(&self, raw: &str) -> ProbeParseOutcome {
         let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            return if self.identity_regex.is_some() {
-                ProbeParseOutcome::IdentityMismatch
-            } else {
-                ProbeParseOutcome::Verified(None)
-            };
-        }
         if self.id == Yq {
-            return parse_yq_output(trimmed);
+            if trimmed.to_ascii_lowercase().contains("mikefarah") {
+                let ver = Regex::new(r"(?i)\bversion\s+v?(\S+)")
+                    .ok()
+                    .and_then(|re| re.captures(trimmed))
+                    .and_then(|c| c.get(1))
+                    .map(|m| m.as_str());
+                let label = match ver {
+                    Some(v) if v.starts_with(|c: char| c.is_ascii_digit()) => {
+                        format!("{v} (mikefarah/go)")
+                    }
+                    _ => "mikefarah/go".to_owned(),
+                };
+                return ProbeParseOutcome::Verified(Some(label));
+            }
+            let Some(ver) = Regex::new(r"^yq[ \t]+(\d+\.\d+\S*)")
+                .ok()
+                .and_then(|re| re.captures(trimmed))
+                .and_then(|c| c.get(1))
+            else {
+                return ProbeParseOutcome::IdentityMismatch;
+            };
+            return ProbeParseOutcome::Verified(Some(format!("{} (python-jq)", ver.as_str())));
         }
-        if self
-            .identity_regex
-            .is_some_and(|re| Regex::new(re).is_ok_and(|r| !r.is_match(trimmed)))
-        {
+        let Some(caps) = Regex::new(self.pattern)
+            .ok()
+            .and_then(|re| re.captures(trimmed))
+        else {
             return ProbeParseOutcome::IdentityMismatch;
-        }
-        if let Ok(re) = Regex::new(self.version_regex)
-            && let Some(caps) = re.captures(trimmed)
-        {
-            return ProbeParseOutcome::Verified(
-                caps.get(1)
-                    .or_else(|| caps.get(0))
-                    .map(|m| m.as_str().trim().to_owned()),
-            );
-        }
-        let first = trimmed.lines().next().unwrap_or("").trim();
-        let cut = first
-            .split(" (")
-            .next()
-            .unwrap_or(first)
-            .split(" Copyright")
-            .next()
-            .unwrap_or(first);
-        ProbeParseOutcome::Verified(Some(cut.chars().take(40).collect()))
+        };
+        ProbeParseOutcome::Verified(caps.get(1).map(|m| m.as_str().to_owned()))
     }
 }
 
-fn parse_yq_output(trimmed: &str) -> ProbeParseOutcome {
-    let lower = trimmed.to_ascii_lowercase();
-    if !lower.contains("yq") {
-        return ProbeParseOutcome::IdentityMismatch;
+/// First line of free-form `--version` output without its `<name>` / `version` prefix or trailing notes.
+pub fn short_version(raw: &str, name: &str) -> Option<String> {
+    let mut s = raw
+        .trim()
+        .lines()
+        .next()?
+        .split(" Copyright")
+        .next()?
+        .trim();
+    let stem = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))
+        .unwrap_or(name);
+    if !stem.is_empty()
+        && s.len() >= stem.len()
+        && s.is_char_boundary(stem.len())
+        && s[..stem.len()].eq_ignore_ascii_case(stem)
+    {
+        let rest = &s[stem.len()..];
+        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
+            s = rest.trim_start();
+            // Skip a leading parenthetical package tag like `grep (GNU grep) 3.12`.
+            if let Some(after_open) = s.strip_prefix('(')
+                && let Some((_, after_close)) = after_open.split_once(')')
+            {
+                s = after_close.trim_start();
+            }
+        }
     }
-    let ver = Regex::new(r"v?(\d+\.\d+\.\d+\S*)")
-        .ok()
-        .and_then(|re| re.captures(trimmed))
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str());
-    let flavor = if lower.contains("mikefarah") {
-        "mikefarah/go"
-    } else if Regex::new(r"^yq\s+\d+\.\d+").is_ok_and(|re| re.is_match(trimmed)) {
-        "python-jq"
-    } else {
-        return ProbeParseOutcome::IdentityMismatch;
-    };
-    ProbeParseOutcome::Verified(Some(
-        ver.map_or_else(|| flavor.to_owned(), |v| format!("{v} ({flavor})")),
-    ))
+    s = s.split(" (").next()?.trim();
+    if s.len() >= 8
+        && s.is_char_boundary(8)
+        && s[..7].eq_ignore_ascii_case("version")
+        && s.as_bytes()[7].is_ascii_whitespace()
+    {
+        s = s[8..].trim_start();
+    }
+    (!s.is_empty()).then(|| s.chars().take(40).collect())
 }
 
 const fn p(
     id: BuiltinProbeId,
     args: &'static [&'static str],
-    id_re: &'static str,
-    ver_re: &'static str,
+    pattern: &'static str,
     pkg_names: &'static [&'static str],
 ) -> BuiltinProbeRecipe {
     BuiltinProbeRecipe {
         id,
         args,
-        capture_stderr: false,
-        identity_regex: Some(id_re),
-        version_regex: ver_re,
+        pattern,
         pkg_names,
     }
 }
@@ -106,108 +118,48 @@ const VER: &[&str] = &["--version"];
 
 /// All audited built-in probe recipes (indexed directly by `BuiltinProbeId as usize`).
 pub const BUILTIN_PROBES: &[BuiltinProbeRecipe] = &[
-    p(Rustc, VER, r"^rustc ", r"^rustc\s+(\S+)", &[]),
-    p(Cargo, VER, r"^cargo ", r"^cargo\s+(\S+)", &[]),
+    p(Rustc, VER, r"^rustc\s+(\S+)", &[]),
+    p(Cargo, VER, r"^cargo\s+(\S+)", &[]),
+    p(CargoNextest, &["-V"], r"^cargo-nextest\s+(\S+)", &[]),
+    p(Just, VER, r"^just\s+(\S+)", &[]),
+    p(Node, &["-v"], r"^v(\d+\.\S*)", &["nodejs"]),
+    p(Pnpm, &["-v"], r"^(\d+\.\d\S*)", &[]),
+    p(Bun, VER, r"^(\d+\.\d\S*)", &[]),
+    p(Deno, VER, r"^deno\s+(\S+)", &[]),
+    p(Clang, VER, r"(?i)\bclang version\s+(\S+)", &[]),
     p(
-        CargoNextest,
-        &["-V"],
-        r"^cargo-nextest ",
-        r"^cargo-nextest\s+(\S+)",
-        &["cargo-nextest"],
-    ),
-    p(Just, VER, r"^just ", r"^just\s+(\S+)", &["just"]),
-    p(Node, &["-v"], r"^v\d+\.", r"^v(\S+)", &["nodejs", "node"]),
-    p(Pnpm, &["-v"], r"^\d+\.\d+", r"^(\S+)", &["pnpm"]),
-    p(Bun, VER, r"^\d+\.\d+", r"^(\S+)", &["bun"]),
-    p(Deno, VER, r"^deno ", r"^deno\s+(\S+)", &["deno"]),
-    p(
-        Clang,
+        Gcc,
         VER,
-        r"(?i)clang",
-        r"(?i)clang version\s+(\S+)",
-        &["clang"],
+        r"(?i)gcc[^(\n]*\([^)\n]*\)\s+(\d+\.\d+(?:\.\d+)?)",
+        &[],
     ),
-    p(Gcc, VER, r"(?i)gcc", r"(\d+\.\d+\.\d+)", &["gcc"]),
-    p(Mold, VER, r"^mold ", r"^mold\s+(\S+)", &["mold"]),
-    p(LdLld, VER, r"(?i)LLD", r"(?i)LLD\s+(\S+)", &["lld"]),
-    BuiltinProbeRecipe {
-        capture_stderr: true,
-        ..p(
-            Python3,
-            &["-V"],
-            r"^Python ",
-            r"^Python\s+(\S+)",
-            &["python", "python3"],
-        )
-    },
-    p(Uv, VER, r"^uv ", r"^uv\s+(\S+)", &["uv"]),
-    p(Ruff, VER, r"^ruff ", r"^ruff\s+(\S+)", &["ruff"]),
-    p(Zig, &["version"], r"^\d+\.\d+", r"^(\S+)", &["zig"]),
+    p(Mold, VER, r"^mold\s+(\S+)", &[]),
+    p(LdLld, VER, r"(?i)\bLLD[ \t]+(\S+)", &["lld"]),
+    p(Python3, &["-V"], r"^Python\s+(\S+)", &["python", "python3"]),
+    p(Uv, VER, r"^uv\s+(\S+)", &[]),
+    p(Ruff, VER, r"^ruff\s+(\S+)", &[]),
+    p(Zig, &["version"], r"^(\d+\.\d\S*)", &[]),
     p(
         Go,
         &["version"],
-        r"^go version ",
-        r"^go version go(\S+)",
-        &["go"],
+        r"^go version (?:devel\s+(?:go)?|go)(\S+)",
+        &[],
     ),
-    p(
-        Git,
-        VER,
-        r"^git version ",
-        r"^git version\s+(\S+)",
-        &["git"],
-    ),
-    p(
-        Docker,
-        VER,
-        r"(?i)Docker version",
-        r"(?i)Docker version\s+([^,\s]+)",
-        &["docker"],
-    ),
-    p(
-        Podman,
-        VER,
-        r"(?i)podman version",
-        r"(?i)podman version\s+(\S+)",
-        &["podman"],
-    ),
-    p(
-        WasmPack,
-        VER,
-        r"^wasm-pack ",
-        r"^wasm-pack\s+(\S+)",
-        &["wasm-pack"],
-    ),
-    p(
-        RustAnalyzer,
-        VER,
-        r"^rust-analyzer ",
-        r"^rust-analyzer\s+(\S+)",
-        &["rust-analyzer"],
-    ),
-    p(
-        CargoFuzz,
-        VER,
-        r"^cargo-fuzz ",
-        r"^cargo-fuzz\s+(\S+)",
-        &["cargo-fuzz"],
-    ),
-    p(Rg, VER, r"^ripgrep ", r"^ripgrep\s+(\S+)", &["ripgrep"]),
-    p(Fd, VER, r"^fd ", r"^fd\s+(\S+)", &["fd", "fd-find"]),
+    p(Git, VER, r"^git version\s+(\S+)", &[]),
+    p(Docker, VER, r"(?i)Docker version\s+([^,\s]+)", &[]),
+    p(Podman, VER, r"(?i)podman version\s+(\S+)", &[]),
+    p(WasmPack, VER, r"^wasm-pack\s+(\S+)", &[]),
+    p(RustAnalyzer, VER, r"^rust-analyzer\s+(\S+)", &[]),
+    p(CargoFuzz, VER, r"^cargo-fuzz\s+(\S+)", &[]),
+    p(Rg, VER, r"^ripgrep\s+(\S+)", &["ripgrep"]),
+    p(Fd, VER, r"^fd\s+(\S+)", &["fd", "fd-find"]),
     p(
         AstGrep,
         VER,
-        r"^(?:ast-grep|sg)\s+\d+\.",
-        r"^(?:ast-grep|sg)\s+(\S+)",
+        r"^(?:ast-grep|sg)\s+(\d+\.\S*)",
         &["ast-grep"],
     ),
-    p(
-        Yq,
-        VER,
-        r"(?i)yq",
-        r"v?(\d+\.\d+\.\d+\S*)",
-        &["yq", "go-yq"],
-    ),
+    p(Yq, VER, r"^yq\b", &[]),
 ];
 
 const _: () = assert!(BUILTIN_PROBES.len() == Yq as usize + 1);

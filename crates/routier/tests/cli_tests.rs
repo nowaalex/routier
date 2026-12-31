@@ -28,6 +28,8 @@ use routier_core::wire::{PROTOCOL_VERSION, decode_response};
 fn routier_cmd(home: &TempDir) -> Command {
     let mut cmd = assert_cmd::cargo::cargo_bin_cmd!("routier");
     cmd.env("ROUTIER_HOME", home.path());
+    // `init` and `skill install` write into agent profiles under the user's home.
+    cmd.env("HOME", home.path()).env("USERPROFILE", home.path());
     cmd
 }
 
@@ -208,14 +210,12 @@ fn supervised_exec_kills_timed_out_process_tree() {
         std::path::Path::new("/bin/sh"),
         &["-c", "sleep 10 & sleep 10"],
         Duration::from_millis(150),
-        true,
     );
     #[cfg(windows)]
     let res = run_supervised(
         std::path::Path::new("cmd.exe"),
         &["/C", "ping -n 10 127.0.0.1 >nul"],
         Duration::from_millis(150),
-        true,
     );
 
     assert!(res.is_none(), "timed-out subprocess should return None");
@@ -644,4 +644,312 @@ fn v03_ux_security_and_upgrade_guards() {
         .assert()
         .code(1)
         .stdout(predicate::str::contains("missing tag 'alpha'"));
+}
+
+#[test]
+fn review_regressions_validators_pack_paths_skill_alias_and_render_guards() {
+    use routier::bootstrap::{extract_routier_version, remote_pack_dest};
+    use routier::guide::render_pick;
+    use routier::render::render_has;
+    use routier::skill::generate_skill_md;
+    use routier::ssh::{is_safe_remote_bin, is_safe_remote_path, is_safe_ssh_target};
+    use routier_core::pick::PickReport;
+    use routier_core::snapshot::HostSnapshot;
+
+    // 1. Split SSH target, remote bin, and single-quoted path allow-lists.
+    assert!(is_safe_ssh_target("worker"));
+    assert!(is_safe_ssh_target("ssh://me@[::1]:2222"));
+    assert!(!is_safe_ssh_target("-oProxyCommand=evil"));
+    assert!(!is_safe_ssh_target("host;id"));
+
+    assert!(is_safe_remote_bin(".local/bin/routier"));
+    assert!(!is_safe_remote_bin("bin;id"));
+    assert!(!is_safe_remote_bin("bin with space"));
+
+    assert!(is_safe_remote_path(".config/routier/team tools.toml"));
+    assert!(!is_safe_remote_path("bad'quote.toml"));
+    assert!(!is_safe_remote_path("bad\nline.toml"));
+
+    // 2. Portable POSIX pack destination mapping (including Windows `\` and `~\`).
+    assert_eq!(
+        remote_pack_dest("team.toml").as_deref(),
+        Some(".config/routier/team.toml")
+    );
+    assert_eq!(
+        remote_pack_dest(r"sub\team tools.toml").as_deref(),
+        Some(".config/routier/sub/team tools.toml")
+    );
+    assert_eq!(
+        remote_pack_dest(r"~\packs\team.toml").as_deref(),
+        Some("packs/team.toml")
+    );
+    assert_eq!(
+        remote_pack_dest("/opt/team.toml").as_deref(),
+        Some("/opt/team.toml")
+    );
+    assert_eq!(remote_pack_dest(r"C:\packs\team.toml"), None);
+
+    // 3. Sentinel-framed version extraction resists same-line OSC/MOTD noise.
+    assert_eq!(
+        extract_routier_version("\x1b]0;routier 9.9.9\x07ROUTIER_VER routier 0.4.0\n").as_deref(),
+        Some("0.4.0")
+    );
+    assert_eq!(extract_routier_version("ROUTIER_VER \n"), None);
+    assert_eq!(
+        extract_routier_version("routier 0.4.0\n").as_deref(),
+        Some("0.4.0")
+    );
+
+    // 4. Single-host SSH-alias config does not duplicate local host in SKILL.md.
+    let user: UserConfig = toml::from_str(
+        "schema = 1\n[hosts.desk]\nssh = \"me@mybox.local\"\nrole = \"workstation\"\n",
+    )
+    .unwrap();
+    let cat = compile_catalog(&[], &user, None);
+    let md = generate_skill_md(&cat, &user, "mybox");
+    assert!(md.contains("on desk via `routier`"));
+    assert!(!md.contains("across mybox, desk"));
+    assert!(!md.contains("`routier hosts`"));
+
+    // 5. Unstyled render_pick emits zero ANSI escapes; render_has shows online `which` even if facts=None.
+    let plain = render_pick(
+        &PickReport {
+            intent: None,
+            winner: None,
+            candidates: Vec::new(),
+            rejected: Vec::new(),
+        },
+        false,
+    );
+    assert!(!plain.contains('\x1b'));
+
+    let mut which = BTreeMap::new();
+    which.insert(
+        "git".to_owned(),
+        ToolObservation {
+            status: ToolStatus::Present,
+            version: Some("2.49.0".to_owned()),
+            version_source: VersionSource::Subprocess,
+            bin_name: Some("git".to_owned()),
+            path: None,
+            resolved_path: None,
+            is_shim: false,
+        },
+    );
+    let has_out = render_has(
+        &cat,
+        &["git".to_owned()],
+        &[HostSnapshot {
+            host: "peer".to_owned(),
+            online: true,
+            facts: None,
+            which,
+            ..HostSnapshot::default()
+        }],
+    );
+    assert!(has_out.contains("peer: 2.49.0"), "{has_out}");
+
+    // 6. Oversized _rpc request (>64 KiB) is rejected explicitly.
+    let home = TempDir::new().unwrap();
+    let huge = "a".repeat(70_000);
+    routier_cmd(&home)
+        .arg("_rpc")
+        .write_stdin(huge)
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("oversized rpc request"));
+}
+
+#[cfg(unix)]
+#[test]
+fn fake_ssh_bootstrap_copy_config_sync_skills_and_fresh_unreachable_recovery() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new().unwrap();
+    let remote = TempDir::new().unwrap();
+    let fake_bin = TempDir::new().unwrap();
+
+    // Fake `ssh`: ignores options until `-- <target> <cmd>`, executes `<cmd>` under `remote` HOME.
+    let ssh_script = fake_bin.path().join("ssh");
+    fs::write(
+        &ssh_script,
+        format!(
+            "#!/bin/sh\n\
+             set -e\n\
+             while [ \"$#\" -gt 0 ]; do\n\
+               if [ \"$1\" = \"--\" ]; then shift; break; fi\n\
+               shift\n\
+             done\n\
+             shift\n\
+             export HOME=\"{0}\"\n\
+             export XDG_CONFIG_HOME=\"{0}/.config\"\n\
+             export XDG_CACHE_HOME=\"{0}/.cache\"\n\
+             export XDG_STATE_HOME=\"{0}/.local/state\"\n\
+             unset ROUTIER_HOME\n\
+             cd \"$HOME\"\n\
+             exec sh -c \"$1\"\n",
+            remote.path().display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ssh_script, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Local config with a space-named local pack to verify safe pack preflight + ordering.
+    let cfg_dir = home.path().join("config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("team tools.toml"),
+        "schema = 1\n[pack]\nid = \"team/tools\"\nversion = \"0.1.0\"\n[groups.custom]\ntitle = \"Custom\"\n",
+    )
+    .unwrap();
+    fs::write(
+        cfg_dir.join("config.toml"),
+        "schema = 1\npacks = [\"std/base\", \"team tools.toml\"]\n",
+    )
+    .unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.path().display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+
+    // 1. Bootstrap with `--copy-config` uploads binary (0755), pack + config (0600), and refreshes skill.
+    routier_cmd(&home)
+        .env("PATH", &path_env)
+        .args(["bootstrap", "peer-a", "--copy-config"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("skills refreshed"));
+
+    let remote_bin = remote.path().join(".local/bin/routier");
+    let remote_cfg = remote.path().join(".config/routier/config.toml");
+    let remote_pack = remote.path().join(".config/routier/team tools.toml");
+    let remote_skill = remote.path().join(".agents/skills/routier/SKILL.md");
+    assert!(remote_bin.is_file());
+    assert!(remote_cfg.is_file());
+    assert!(remote_pack.is_file());
+    assert!(remote_skill.is_file());
+    assert_eq!(
+        fs::metadata(&remote_bin).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    assert_eq!(
+        fs::metadata(&remote_cfg).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert_eq!(
+        fs::metadata(&remote_pack).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+
+    // 2. Seed a fresh negative-cache entry for `peer-a`; verify `--fresh` clears it permanently.
+    let unreach = home.path().join("cache/v2/unreachable.json");
+    let now = routier::cache::now_unix();
+    fs::create_dir_all(unreach.parent().unwrap()).unwrap();
+    fs::write(
+        &unreach,
+        format!(r#"{{"peer-a":{{"at":{now},"error":"simulated down"}}}}"#),
+    )
+    .unwrap();
+
+    routier_cmd(&home)
+        .env("PATH", &path_env)
+        .args(["hosts"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("simulated down"));
+
+    routier_cmd(&home)
+        .env("PATH", &path_env)
+        .args(["--fresh", "hosts"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("peer-a"))
+        .stdout(predicate::str::contains("simulated down").not());
+
+    // Subsequent ordinary `hosts` (without `--fresh`) stays online because `unreachable.json` was cleared.
+    routier_cmd(&home)
+        .env("PATH", &path_env)
+        .args(["hosts"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("simulated down").not())
+        .stdout(predicate::str::contains("[up v"));
+}
+
+#[cfg(unix)]
+#[test]
+fn failing_probe_and_probe_kind_change_never_verify_or_reuse_stale_cache() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new().unwrap();
+    let fake_bin = TempDir::new().unwrap();
+    let cfg_dir = home.path().join("config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+
+    // 1. Failing clang shim (exit 126 with error text mentioning clang) must NOT verify as present.
+    let fake_clang = fake_bin.path().join("fake-clang");
+    fs::write(
+        &fake_clang,
+        "#!/bin/sh\necho 'No version is set for command clang' >&2\nexit 126\n",
+    )
+    .unwrap();
+    fs::set_permissions(&fake_clang, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // 2. Non-rg binary used to test switching `version_cmd` -> `probe = "builtin:rg"` invalidates cache.
+    let fake_other = fake_bin.path().join("othertool");
+    fs::write(&fake_other, "#!/bin/sh\necho 'othertool 9.9.9'\n").unwrap();
+    fs::set_permissions(&fake_other, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg_file = cfg_dir.join("config.toml");
+    fs::write(
+        &cfg_file,
+        format!(
+            "schema = 1\n\
+             packs = [\"std/base\"]\n\
+             extra_bin_dirs = [\"{}\"]\n\
+             [tools.bad-clang]\n\
+             in = \"core\"\n\
+             bin = [\"fake-clang\"]\n\
+             probe = \"builtin:clang\"\n\
+             [tools.switch-tool]\n\
+             in = \"core\"\n\
+             bin = [\"othertool\"]\n\
+             version_cmd = [\"--version\"]\n",
+            fake_bin.path().display()
+        ),
+    )
+    .unwrap();
+
+    routier_cmd(&home)
+        .args(["has", "bad-clang", "switch-tool"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("bad-clang").and(predicate::str::contains("unverified")))
+        .stdout(predicate::str::contains("switch-tool").and(predicate::str::contains("9.9.9")));
+
+    // Switch `switch-tool` from `version_cmd` to `probe = "builtin:rg"` without touching the binary.
+    // The stamp must change and re-probe (producing `unverified`, NOT cached `9.9.9`).
+    fs::write(
+        &cfg_file,
+        format!(
+            "schema = 1\n\
+             packs = [\"std/base\"]\n\
+             extra_bin_dirs = [\"{}\"]\n\
+             [tools.switch-tool]\n\
+             in = \"core\"\n\
+             bin = [\"othertool\"]\n\
+             probe = \"builtin:rg\"\n",
+            fake_bin.path().display()
+        ),
+    )
+    .unwrap();
+
+    routier_cmd(&home)
+        .args(["has", "switch-tool"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("unverified"))
+        .stdout(predicate::str::contains("9.9.9").not());
 }

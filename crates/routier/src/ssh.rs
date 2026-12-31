@@ -1,41 +1,26 @@
 use std::collections::BTreeMap;
-use std::io::{Read, Write};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
-
-use process_wrap::std::CommandWrap;
-#[cfg(windows)]
-use process_wrap::std::JobObject;
-#[cfg(unix)]
-use process_wrap::std::ProcessGroup;
+use std::io::ErrorKind;
+use std::process::Command;
+use std::time::Duration;
 
 use routier_core::facts::{HostFacts, ToolObservation};
-use routier_core::model::{HostConfig, UserConfig};
+use routier_core::model::UserConfig;
+use routier_core::snapshot::HostSnapshot;
 use routier_core::wire::{
     MAX_RPC_RESPONSE_BYTES, PROTOCOL_VERSION, RpcOp, RpcRequest, RpcResponse, RpcToolSpec,
     decode_response,
 };
 
 use crate::cache::{
-    CACHE_FORMAT_VERSION, CachePaths, RemoteHostCache, UnreachableCache, UnreachableEntry,
-    now_unix, read_json_best_effort, write_cache_best_effort,
+    CachePaths, RemoteHostCache, Unreachable, is_fresh, load_cache, now_unix,
+    read_json_best_effort, write_cache_best_effort,
 };
+use crate::probe::exec::{ExecOutput, supervise};
 
-const SSH_TIMEOUT: Duration = Duration::from_secs(8);
+const RPC_TIMEOUT: Duration = Duration::from_secs(8);
 const UNREACHABLE_TTL_SECS: u64 = 60;
 
-/// Result of querying one host (local or remote).
-#[derive(Debug, Clone)]
-pub struct HostFetchResult {
-    pub host: String,
-    pub online: bool,
-    pub received_at: Option<u64>,
-    pub routier_version: Option<String>,
-    pub config_warning: Option<String>,
-    pub facts: Option<HostFacts>,
-    pub which: BTreeMap<String, ToolObservation>,
-    pub error: Option<String>,
-}
+type UnreachableCache = BTreeMap<String, Unreachable>;
 
 /// Options for fleet-wide fetching.
 #[derive(Debug, Clone, Default)]
@@ -71,10 +56,9 @@ pub fn resolve_local_host_key(user: &UserConfig, local_hostname: &str) -> String
 
 /// Clear a host's negative-cache entry (called after `routier bootstrap` succeeds).
 pub fn clear_unreachable(cache: &CachePaths, host: &str) {
-    let mut unreach =
-        read_json_best_effort::<UnreachableCache>(&cache.unreachable()).unwrap_or_default();
-    if unreach.hosts.remove(host).is_some() {
-        write_cache_best_effort(&cache.unreachable(), &unreach);
+    let mut down: UnreachableCache = load_cache(&cache.unreachable(), false);
+    if down.remove(host).is_some() {
+        write_cache_best_effort(&cache.unreachable(), &down);
     }
 }
 
@@ -86,141 +70,108 @@ pub fn fetch_fleet(
     local_which: BTreeMap<String, ToolObservation>,
     cache: &CachePaths,
     opts: &FetchOptions,
-) -> Vec<HostFetchResult> {
-    let local_name = resolve_local_host_key(user, &local_facts.host);
-    let host_order = configured_host_order(user, &local_name);
+) -> Vec<HostSnapshot> {
+    let local = resolve_local_host_key(user, &local_facts.host);
+    let order = configured_host_order(user, &local);
     let now = now_unix();
-    let mut unreach = if opts.fresh {
-        UnreachableCache::default()
-    } else {
-        read_json_best_effort::<UnreachableCache>(&cache.unreachable()).unwrap_or_default()
+    let mut down: UnreachableCache = load_cache(&cache.unreachable(), false);
+    let snapshot = |host: &str| HostSnapshot {
+        host: host.to_owned(),
+        config: user.hosts.get(host).cloned().unwrap_or_default(),
+        ..HostSnapshot::default()
     };
 
-    let mut map = BTreeMap::from([(
-        local_name.clone(),
-        HostFetchResult {
-            host: local_name.clone(),
-            online: true,
-            received_at: Some(now),
-            routier_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
-            config_warning: None,
-            facts: Some(local_facts),
-            which: local_which,
-            error: None,
-        },
-    )]);
-
-    let remotes: Vec<&String> = host_order.iter().filter(|h| **h != local_name).collect();
-    let mut unreach_dirty = false;
-    if !remotes.is_empty() {
-        let fetched: Vec<(String, HostFetchResult, UnreachUpdate)> = std::thread::scope(|s| {
-            let handles: Vec<_> = remotes
-                .into_iter()
-                .map(|host| {
-                    let hcfg = user.hosts.get(host.as_str()).cloned().unwrap_or_default();
-                    let down = (!opts.fresh)
-                        .then(|| unreach.hosts.get(host))
-                        .flatten()
-                        .filter(|e| now.saturating_sub(e.at) < UNREACHABLE_TTL_SECS)
-                        .cloned();
-                    s.spawn(move || fetch_one_remote(host, &hcfg, down, cache, opts))
+    let mut fleet: Vec<HostSnapshot> = std::thread::scope(|s| {
+        let handles: Vec<_> = (order.iter().filter(|h| **h != local))
+            .map(|host| {
+                let mut snap = snapshot(host);
+                snap.error = if opts.offline {
+                    Some("offline mode".to_owned())
+                } else if !opts.fresh {
+                    down.get(host)
+                        .filter(|e| is_fresh(e.at, now, UNREACHABLE_TTL_SECS))
+                        .map(|e| format!("{} (cached; pass --fresh to retry)", e.error))
+                } else {
+                    None
+                };
+                s.spawn(move || {
+                    let skipped = snap.error.is_some();
+                    (fetch_remote(snap, cache, opts), skipped)
                 })
-                .collect();
-            handles.into_iter().filter_map(|h| h.join().ok()).collect()
-        });
-        for (host, res, upd) in fetched {
-            map.insert(host.clone(), res);
-            match upd {
-                UnreachUpdate::Keep => {}
-                UnreachUpdate::Clear => {
-                    unreach_dirty = true;
-                    unreach.hosts.remove(&host);
-                }
-                UnreachUpdate::Set(e) => {
-                    unreach_dirty = true;
-                    unreach.hosts.insert(host, e);
-                }
+            })
+            .collect();
+        let mut changed = false;
+        let mut fleet = Vec::new();
+        for (snap, skipped) in handles.into_iter().filter_map(|h| h.join().ok()) {
+            if let Some(error) = snap.error.clone().filter(|_| !skipped) {
+                down.insert(snap.host.clone(), Unreachable { at: now, error });
+                changed = true;
+            } else if snap.online {
+                changed |= down.remove(&snap.host).is_some();
             }
+            fleet.push(snap);
         }
-    }
-    if unreach_dirty {
-        write_cache_best_effort(&cache.unreachable(), &unreach);
-    }
-    host_order
-        .into_iter()
-        .filter_map(|h| map.remove(&h))
-        .collect()
+        if changed {
+            write_cache_best_effort(&cache.unreachable(), &down);
+        }
+        fleet
+    });
+
+    let position = order.iter().position(|h| *h == local).unwrap_or(0);
+    let local_snapshot = HostSnapshot {
+        is_local: true,
+        online: true,
+        received_at: Some(now),
+        routier_version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+        facts: Some(local_facts),
+        which: local_which,
+        ..snapshot(&local)
+    };
+    fleet.insert(position.min(fleet.len()), local_snapshot);
+    fleet
 }
 
-enum UnreachUpdate {
-    Keep,
-    Clear,
-    Set(UnreachableEntry),
-}
-
-fn fetch_one_remote(
-    host: &str,
-    hcfg: &HostConfig,
-    down: Option<UnreachableEntry>,
-    cache: &CachePaths,
-    opts: &FetchOptions,
-) -> (String, HostFetchResult, UnreachUpdate) {
-    if opts.offline {
-        return (
-            host.to_owned(),
-            fallback_cached(host, cache, "offline mode"),
-            UnreachUpdate::Keep,
-        );
-    }
-    if let Some(d) = down {
-        let reason = if d.error.is_empty() {
-            "recently unreachable (cached; pass --fresh to retry)".to_owned()
-        } else {
-            format!("{} (cached; pass --fresh to retry)", d.error)
-        };
-        return (
-            host.to_owned(),
-            fallback_cached(host, cache, &reason),
-            UnreachUpdate::Keep,
-        );
-    }
-    match query_remote_ssh(host, hcfg.ssh.as_deref(), hcfg.bin.as_deref(), opts) {
-        Ok(resp) => {
-            if let Some(ref f) = resp.facts {
-                write_cache_best_effort(
-                    &cache.remote(host),
-                    &RemoteHostCache {
-                        format: CACHE_FORMAT_VERSION,
-                        received_at: now_unix(),
+/// Query `snap.host` live, or fall back to its cached facts when it is skipped or fails.
+fn fetch_remote(mut snap: HostSnapshot, cache: &CachePaths, opts: &FetchOptions) -> HostSnapshot {
+    let path = cache.file("remote", &snap.host);
+    if snap.error.is_none() {
+        match query_remote_ssh(&snap, opts) {
+            Ok(resp) => {
+                let received_at = now_unix();
+                if let Some(facts) = &resp.facts {
+                    let entry = RemoteHostCache {
+                        received_at,
                         routier_version: Some(resp.routier_version.clone()),
-                        facts: f.clone(),
-                    },
-                );
-            }
-            (
-                host.to_owned(),
-                HostFetchResult {
-                    host: host.to_owned(),
+                        facts: facts.clone(),
+                    };
+                    write_cache_best_effort(&path, &entry);
+                }
+                return HostSnapshot {
                     online: true,
-                    received_at: Some(now_unix()),
+                    received_at: Some(received_at),
                     routier_version: Some(resp.routier_version),
                     config_warning: resp.config_warning,
                     facts: resp.facts,
                     which: resp.which,
-                    error: None,
-                },
-                UnreachUpdate::Clear,
-            )
+                    ..snap
+                };
+            }
+            Err(e) => snap.error = Some(e),
         }
-        Err(err) => (
-            host.to_owned(),
-            fallback_cached(host, cache, &err),
-            UnreachUpdate::Set(UnreachableEntry {
-                at: now_unix(),
-                error: err,
-            }),
-        ),
     }
+    if let Some(cached) = load_remote_cache(cache, &snap.host) {
+        snap.received_at = Some(cached.received_at);
+        snap.routier_version = cached.routier_version;
+        snap.facts = Some(cached.facts);
+    }
+    snap
+}
+
+fn load_remote_cache(cache: &CachePaths, host: &str) -> Option<RemoteHostCache> {
+    read_json_best_effort(&cache.file("remote", host)).or_else(|| {
+        let legacy = cache.legacy_remote(host)?;
+        read_json_best_effort(&legacy)
+    })
 }
 
 pub fn configured_host_order(user: &UserConfig, local_host: &str) -> Vec<String> {
@@ -237,137 +188,90 @@ pub fn configured_host_order(user: &UserConfig, local_host: &str) -> Vec<String>
     order
 }
 
-fn fallback_cached(host: &str, cache: &CachePaths, err: &str) -> HostFetchResult {
-    let valid = read_json_best_effort::<RemoteHostCache>(&cache.remote(host))
-        .filter(|c| c.format == CACHE_FORMAT_VERSION);
-    HostFetchResult {
-        host: host.to_owned(),
-        online: false,
-        received_at: valid.as_ref().map(|c| c.received_at),
-        routier_version: valid.as_ref().and_then(|c| c.routier_version.clone()),
-        config_warning: None,
-        facts: valid.map(|c| c.facts),
-        which: BTreeMap::new(),
-        error: Some(err.to_owned()),
-    }
-}
-
 /// Normalize a remote binary path (stripping leading `~/` so it stays relative to `$HOME`).
 pub fn normalize_remote_bin(raw: &str) -> &str {
     raw.strip_prefix("~/").unwrap_or(raw)
 }
 
-fn query_remote_ssh(
-    host: &str,
-    ssh_override: Option<&str>,
-    bin_override: Option<&str>,
-    opts: &FetchOptions,
-) -> Result<RpcResponse, String> {
-    let target = ssh_override.unwrap_or(host);
-    if !is_safe_remote_target(target) {
+/// Run `remote_cmd` on `target` over OpenSSH, optionally sharing a mux control socket.
+pub fn ssh_exec(
+    target: &str,
+    remote_cmd: &str,
+    input: &[u8],
+    timeout: Duration,
+    connect_timeout_secs: u64,
+    multiplex: bool,
+) -> Result<ExecOutput, String> {
+    if !is_safe_ssh_target(target) {
         return Err(format!("invalid ssh host target '{target}'"));
     }
-    let remote_cmd = match bin_override {
-        Some(bin) if !is_safe_remote_target(bin) => {
+    let mut cmd = Command::new("ssh");
+    cmd.args([
+        "-T",
+        "-o",
+        "BatchMode=yes",
+        "-o",
+        &format!("ConnectTimeout={connect_timeout_secs}"),
+        "-o",
+        "ServerAliveInterval=5",
+        "-o",
+        "ServerAliveCountMax=2",
+    ]);
+    #[cfg(unix)]
+    if multiplex && let Some(ctl) = short_writable_control_path() {
+        cmd.args(["-o", "ControlMaster=auto", "-o", "ControlPersist=60"]);
+        cmd.args(["-o", &format!("ControlPath={ctl}")]);
+    }
+    #[cfg(not(unix))]
+    let _ = multiplex;
+    cmd.args(["--", target, remote_cmd]);
+    supervise(cmd, Some(input), timeout, MAX_RPC_RESPONSE_BYTES).map_err(|e| match e.kind() {
+        ErrorKind::TimedOut => "timeout: ssh timed out".to_owned(),
+        _ => format!("ssh failed: {e}"),
+    })
+}
+
+fn query_remote_ssh(snap: &HostSnapshot, opts: &FetchOptions) -> Result<RpcResponse, String> {
+    let host = &snap.host;
+    let remote_cmd = match snap.config.bin.as_deref() {
+        Some(bin) if !is_safe_remote_bin(bin) => {
             return Err(format!("invalid remote binary path '{bin}'"));
         }
         Some(bin) => format!("{} _rpc", normalize_remote_bin(bin)),
         None => "PATH=\"$HOME/.local/bin:$PATH\" routier _rpc".to_owned(),
     };
-
-    let req_id = format!("{host}-{}", now_unix());
+    let op = if opts.tools.is_empty() {
+        RpcOp::Facts
+    } else {
+        RpcOp::Has
+    };
     let req = RpcRequest {
         protocol: PROTOCOL_VERSION,
-        id: req_id.clone(),
-        op: if opts.tools.is_empty() {
-            RpcOp::Facts
-        } else {
-            RpcOp::Has
-        },
+        id: format!("{host}-{}", now_unix()),
+        op,
         fresh: opts.fresh,
         tools: opts.tools.clone(),
         extra_tools: opts.extra_tools.clone(),
         sysctls: opts.sysctls.clone(),
         env_vars: opts.env_vars.clone(),
     };
-    let req_line = format!(
-        "{}\n",
-        serde_json::to_string(&req).map_err(|e| e.to_string())?
-    );
+    let line = serde_json::to_string(&req).map_err(|e| e.to_string())? + "\n";
+    let target = snap.config.ssh.as_deref().unwrap_or(host);
+    let out = ssh_exec(target, &remote_cmd, line.as_bytes(), RPC_TIMEOUT, 3, true)?;
 
-    let mut cmd = Command::new("ssh");
-    cmd.args(["-T", "-o", "BatchMode=yes", "-o", "ConnectTimeout=3"]);
-    #[cfg(unix)]
-    if let Some(ctl) = short_writable_control_path() {
-        cmd.args([
-            "-o",
-            "ControlMaster=auto",
-            "-o",
-            "ControlPersist=60",
-            "-o",
-            &format!("ControlPath={ctl}"),
-        ]);
-    }
-    cmd.args(["--", target, &remote_cmd])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut wrap = CommandWrap::from(cmd);
-    #[cfg(unix)]
-    wrap.wrap(ProcessGroup::leader());
-    #[cfg(windows)]
-    wrap.wrap(JobObject);
-    let mut child = wrap.spawn().map_err(|e| format!("ssh spawn failed: {e}"))?;
-
-    if let Some(mut stdin) = child.stdin().take() {
-        let _ = stdin.write_all(req_line.as_bytes());
-    }
-    let out_h = std::thread::spawn({
-        let p = child.stdout().take();
-        move || read_bounded(p, MAX_RPC_RESPONSE_BYTES)
-    });
-    let err_h = std::thread::spawn({
-        let p = child.stderr().take();
-        move || read_bounded(p, 16 * 1024)
-    });
-
-    let deadline = Instant::now() + SSH_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) if Instant::now() < deadline => std::thread::sleep(Duration::from_millis(10)),
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-    let (stdout, stderr) = (
-        out_h.join().unwrap_or_default(),
-        err_h.join().unwrap_or_default(),
-    );
-
-    let Some(st) = status else {
-        return Err("timeout: ssh timed out".to_owned());
-    };
-    if !st.success() && !stdout.contains("ROUTIER1 ") {
-        return Err(summarize_ssh_error(host, &stderr));
-    }
-    let resp = decode_response(&stdout, &req_id).map_err(|e| {
-        if stderr.trim().is_empty() {
+    let resp = decode_response(&out.stdout, &req.id).map_err(|e| {
+        if out.success && out.stderr.trim().is_empty() {
             e.to_string()
         } else {
-            summarize_ssh_error(host, &stderr)
+            summarize_ssh_error(host, &out.stderr)
         }
     })?;
-    if !resp.ok {
-        return Err(resp
-            .error
-            .unwrap_or_else(|| "remote rpc returned ok=false".to_owned()));
+    if resp.ok {
+        Ok(resp)
+    } else {
+        let error = resp.error;
+        Err(error.unwrap_or_else(|| "remote rpc returned ok=false".to_owned()))
     }
-    Ok(resp)
 }
 
 #[cfg(unix)]
@@ -414,14 +318,6 @@ fn summarize_ssh_error(host: &str, stderr: &str) -> String {
     }
 }
 
-fn read_bounded<R: Read>(reader: Option<R>, limit: usize) -> String {
-    let mut buf = Vec::new();
-    if let Some(r) = reader {
-        let _ = r.take(limit as u64).read_to_end(&mut buf);
-    }
-    String::from_utf8_lossy(&buf).into_owned()
-}
-
 /// Format elapsed seconds concisely (`12s`, `5m`, `3h`, `2d`).
 pub fn format_age(ts: u64) -> String {
     let s = now_unix().saturating_sub(ts);
@@ -433,7 +329,7 @@ pub fn format_age(ts: u64) -> String {
     }
 }
 
-/// Helper to load cached peer facts without making any SSH connections.
+/// Load cached peer facts without making any SSH connections.
 pub fn load_cached_peers(
     user: &UserConfig,
     local_host: &str,
@@ -442,17 +338,27 @@ pub fn load_cached_peers(
     configured_host_order(user, local_host)
         .into_iter()
         .filter(|h| h != local_host)
-        .filter_map(|h| {
-            read_json_best_effort::<RemoteHostCache>(&cache.remote(&h))
-                .filter(|c| c.format == CACHE_FORMAT_VERSION)
-                .map(|c| (h, c.facts))
-        })
+        .filter_map(|h| Some((h.clone(), load_remote_cache(cache, &h)?.facts)))
         .collect()
 }
 
-/// Check that a path/target has no shell metacharacters.
-pub fn is_safe_remote_target(s: &str) -> bool {
-    !s.trim().is_empty()
+/// Allow-list for an OpenSSH destination argument (supports `user@host` and `ssh://user@[::1]:22`).
+pub fn is_safe_ssh_target(s: &str) -> bool {
+    !s.is_empty()
         && !s.starts_with('-')
-        && !s.contains(['\n', '\r', ';', '&', '|', '`', '$', '\''])
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/@:~+%[]".contains(c))
+}
+
+/// Allow-list for a remote executable path spliced unquoted into a remote command line.
+pub fn is_safe_remote_bin(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with('-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || "._-/@:~+%\\".contains(c))
+}
+
+/// Allow-list for a remote destination path spliced inside POSIX single quotes `'...'`.
+pub fn is_safe_remote_path(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && !s.contains('\'') && !s.chars().any(char::is_control)
 }

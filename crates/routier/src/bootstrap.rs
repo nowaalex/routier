@@ -1,7 +1,6 @@
-use std::fmt::Write as _;
+use std::fmt::Write;
 use std::fs;
-use std::io::Write;
-use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use routier_core::doctor::is_version_greater;
 use routier_core::model::UserConfig;
@@ -10,18 +9,22 @@ use routier_core::types::HostId;
 use crate::builtins::load_builtin_pack;
 use crate::config::{AppPaths, expand_tilde};
 use crate::probe::hw::hostname;
-use crate::setup::render_starter_config;
+use crate::setup::write_starter_config;
 use crate::ssh::{
-    clear_unreachable, is_safe_remote_target, normalize_remote_bin, resolve_local_host_key,
+    clear_unreachable, is_safe_remote_bin, is_safe_remote_path, normalize_remote_bin,
+    resolve_local_host_key, ssh_exec,
 };
 
 const INSTALL_SH_URL: &str = "https://raw.githubusercontent.com/nowaalex/routier/main/install.sh";
+const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
+const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 
 #[derive(Debug, Clone, Default)]
 pub struct BootstrapOptions {
     pub ssh_override: Option<String>,
     pub bin_override: Option<String>,
     pub copy_config: bool,
+    pub sync_skills: bool,
     pub force: bool,
 }
 
@@ -32,27 +35,22 @@ pub fn run_bootstrap_all(
     paths: &AppPaths,
 ) -> Result<i32, String> {
     let local = resolve_local_host_key(user, &hostname());
-    let remotes: Vec<&str> = user
-        .hosts
-        .keys()
-        .map(HostId::as_str)
-        .filter(|h| *h != local)
-        .collect();
+    let remotes: Vec<&HostId> = user.hosts.keys().filter(|h| ***h != *local).collect();
     if remotes.is_empty() {
         return Err("no remote hosts configured (pass `<host>`)".to_owned());
     }
-    let mut failed = false;
+    let mut code = 0;
     for host in remotes {
         if let Err(e) = run_bootstrap(host, opts, user, paths) {
             eprintln!("error    -> {host}: {e}");
-            failed = true;
+            code = 1;
         }
     }
-    Ok(i32::from(failed))
+    Ok(code)
 }
 
 /// Install or upgrade `routier` onto a remote SSH peer, register it in local
-/// `config.toml`, clear its negative-cache entry, and verify via `--version`.
+/// `config.toml`, optionally sync config and skills, and verify via `--version`.
 pub fn run_bootstrap(
     host: &str,
     opts: &BootstrapOptions,
@@ -60,208 +58,236 @@ pub fn run_bootstrap(
     paths: &AppPaths,
 ) -> Result<i32, String> {
     HostId::parse(host).map_err(|e| format!("invalid host id: {e}"))?;
-    let hc = user.hosts.get(host);
-    let ssh_target = opts
-        .ssh_override
-        .as_deref()
-        .or_else(|| hc.and_then(|h| h.ssh.as_deref()))
-        .unwrap_or(host);
-    let raw_bin = opts
-        .bin_override
-        .as_deref()
-        .or_else(|| hc.and_then(|h| h.bin.as_deref()))
-        .unwrap_or(".local/bin/routier");
-    if !is_safe_remote_target(ssh_target) || !is_safe_remote_target(raw_bin) {
-        return Err(format!("unsafe ssh target or bin path for '{host}'"));
+    let hc = user.hosts.get(host).cloned().unwrap_or_default();
+    let ssh = opts.ssh_override.clone().or(hc.ssh);
+    let target = ssh.as_deref().unwrap_or(host);
+    let bin = opts.bin_override.clone().or(hc.bin);
+    let remote_bin = normalize_remote_bin(bin.as_deref().unwrap_or(".local/bin/routier"));
+    if !is_safe_remote_bin(remote_bin) {
+        return Err(format!("unsafe bin path '{remote_bin}' for '{host}'"));
     }
-    let remote_bin = normalize_remote_bin(raw_bin);
 
-    println!("probing  -> {host} ({ssh_target})...");
-    let probe_out = ssh_exec(
-        ssh_target,
+    println!("probing  -> {host} ({target})...");
+    let probe = remote_run(
+        target,
         &format!(
-            "echo ROUTIER_UNAME \"$(uname -sm)\"; ({remote_bin} --version 2>/dev/null || true)"
+            "echo ROUTIER_UNAME \"$(uname -sm)\"; \
+             echo ROUTIER_VER \"$({remote_bin} --version 2>/dev/null || true)\""
         ),
-        None,
+        &[],
+        PROBE_TIMEOUT,
     )?;
-    let (remote_os, remote_arch) = parse_uname_sm(&probe_out);
-    let prior_ver = extract_routier_version(&probe_out);
+    let (remote_os, remote_arch) = parse_uname_sm(&probe);
+    let prior_ver = extract_routier_version(&probe);
     let local_ver = env!("CARGO_PKG_VERSION");
 
-    if let Some(pv) = prior_ver
-        .as_deref()
-        .filter(|pv| !opts.force && is_version_greater(pv, local_ver))
+    if let Some(pv) =
+        (prior_ver.as_deref()).filter(|pv| !opts.force && is_version_greater(pv, local_ver))
     {
         println!(
             "kept     -> {host} already runs newer routier {pv} > local {local_ver} (--force to downgrade)"
         );
-    } else if remote_os == std::env::consts::OS && remote_arch == std::env::consts::ARCH {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let bytes = fs::read(&exe).map_err(|e| format!("cannot read {}: {e}", exe.display()))?;
+    } else if (remote_os, remote_arch) == (std::env::consts::OS, std::env::consts::ARCH) {
+        let bytes = std::env::current_exe()
+            .and_then(fs::read)
+            .map_err(|e| format!("cannot read own executable: {e}"))?;
         println!(
             "upload   -> streaming {:.1} MiB ({remote_os}/{remote_arch}) to {host}:{remote_bin}",
             bytes.len() as f64 / 1_048_576.0
         );
-        remote_atomic_write(ssh_target, remote_bin, &bytes, true)?;
+        remote_atomic_write(target, remote_bin, &bytes, "0755", TRANSFER_TIMEOUT)?;
     } else {
         println!("install  -> {host} is {remote_os}/{remote_arch}; running install.sh...");
-        ssh_exec(
-            ssh_target,
-            &format!("curl -fsSL {INSTALL_SH_URL} | sh"),
-            None,
-        )?;
+        let install_cmd = if remote_bin == ".local/bin/routier" {
+            format!("curl -fsSL {INSTALL_SH_URL} | sh")
+        } else {
+            format!(
+                "set -e; d=\"$(dirname '{remote_bin}')\"; mkdir -p \"$d\"; \
+                 curl -fsSL {INSTALL_SH_URL} | ROUTIER_INSTALL_DIR=\"$d\" sh; \
+                 [ \"$d/routier\" = '{remote_bin}' ] || mv -f \"$d/routier\" '{remote_bin}'"
+            )
+        };
+        remote_run(target, &install_cmd, &[], TRANSFER_TIMEOUT)?;
     }
 
-    if ensure_host_registered(paths, host, ssh_target, remote_bin, remote_os)? {
+    if ensure_host_registered(paths, host, target, remote_bin, remote_os)
+        .map_err(|e| format!("cannot update {}: {e}", paths.config_file.display()))?
+    {
         println!(
             "register -> added [hosts.{host}] to {}",
             paths.config_file.display()
         );
     }
-
     if opts.copy_config {
-        let cfg = fs::read(&paths.config_file)
-            .map_err(|e| format!("cannot read {}: {e}", paths.config_file.display()))?;
-        remote_atomic_write(ssh_target, ".config/routier/config.toml", &cfg, false)?;
-        for pref in user.packs.iter().flatten() {
-            let p = expand_tilde(pref, &paths.config_dir);
-            if load_builtin_pack(pref).is_none()
-                && p.is_file()
-                && let Some(fname) = p.file_name().and_then(|n| n.to_str())
-                && is_safe_remote_target(fname)
-                && let Ok(bytes) = fs::read(&p)
-            {
-                remote_atomic_write(
-                    ssh_target,
-                    &format!(".config/routier/{fname}"),
-                    &bytes,
-                    false,
-                )?;
-            }
-        }
+        copy_config(target, user, paths)?;
         println!("config   -> synced ~/.config/routier/config.toml to {host}");
     }
 
-    let vout = ssh_exec(ssh_target, &format!("{remote_bin} --version"), None)?;
-    let new_ver = extract_routier_version(&vout)
-        .unwrap_or_else(|| vout.lines().last().unwrap_or("").trim().to_owned());
+    let out = remote_run(
+        target,
+        &format!("echo ROUTIER_VER \"$({remote_bin} --version)\""),
+        &[],
+        PROBE_TIMEOUT,
+    )?;
+    let new_ver = extract_routier_version(&out)
+        .ok_or_else(|| format!("unexpected `{remote_bin} --version` output: {}", out.trim()))?;
     clear_unreachable(&paths.cache(), host);
-    match prior_ver {
-        Some(old) => println!("verified -> {host}: routier {old} -> {new_ver}"),
-        None => println!("verified -> {host}: routier {new_ver}"),
+
+    // A copied config changes the generated skill, so both travel together.
+    let sync_skills = opts.copy_config || opts.sync_skills;
+    if sync_skills {
+        remote_run(
+            target,
+            &format!("{remote_bin} skill install >/dev/null"),
+            &[],
+            PROBE_TIMEOUT,
+        )
+        .map_err(|e| format!("verified routier {new_ver}, but remote skill refresh failed: {e}"))?;
     }
+    let from = prior_ver.map_or_else(String::new, |old| format!("{old} -> "));
+    let skills = if sync_skills {
+        " (skills refreshed)"
+    } else {
+        ""
+    };
+    println!("verified -> {host}: routier {from}{new_ver}{skills}");
     Ok(0)
 }
 
-fn remote_atomic_write(target: &str, dest: &str, bytes: &[u8], exec: bool) -> Result<(), String> {
-    let chmod = if exec {
-        format!("chmod 0755 '{dest}.tmp.$$'; ")
+/// Map a local non-builtin pack reference from `config.toml` to a POSIX remote path.
+pub fn remote_pack_dest(pack: &str) -> Option<String> {
+    let norm = pack.replace('\\', "/");
+    if let Some(rest) = norm.strip_prefix("~/") {
+        return (!rest.is_empty()).then(|| rest.to_owned());
+    }
+    if norm.is_empty() || norm.as_bytes().get(1) == Some(&b':') {
+        return None;
+    }
+    Some(if norm.starts_with('/') {
+        norm
     } else {
-        String::new()
-    };
+        format!(".config/routier/{norm}")
+    })
+}
+
+/// Copy every referenced local pack first, then `config.toml`, using mode `0600`.
+fn copy_config(target: &str, user: &UserConfig, paths: &AppPaths) -> Result<(), String> {
+    let mut uploads: Vec<(String, Vec<u8>)> = Vec::new();
+    for pack in user.packs.iter().flatten() {
+        if load_builtin_pack(pack).is_none() {
+            let dest = remote_pack_dest(pack).ok_or_else(|| {
+                format!("cannot copy non-portable pack path '{pack}' to remote peer")
+            })?;
+            if !is_safe_remote_path(&dest) {
+                return Err(format!("unsafe remote pack path '{dest}'"));
+            }
+            let local = expand_tilde(pack, &paths.config_dir);
+            let bytes =
+                fs::read(&local).map_err(|e| format!("cannot read {}: {e}", local.display()))?;
+            uploads.push((dest, bytes));
+        }
+    }
+    let cfg_bytes = fs::read(&paths.config_file)
+        .map_err(|e| format!("cannot read {}: {e}", paths.config_file.display()))?;
+    for (dest, bytes) in &uploads {
+        remote_atomic_write(target, dest, bytes, "0600", PROBE_TIMEOUT)?;
+    }
+    remote_atomic_write(
+        target,
+        ".config/routier/config.toml",
+        &cfg_bytes,
+        "0600",
+        PROBE_TIMEOUT,
+    )
+}
+
+fn remote_atomic_write(
+    target: &str,
+    dest: &str,
+    bytes: &[u8],
+    mode: &str,
+    timeout: Duration,
+) -> Result<(), String> {
+    if !is_safe_remote_path(dest) {
+        return Err(format!("unsafe remote path '{dest}'"));
+    }
+    let expected = bytes.len();
     let cmd = format!(
-        "set -e; mkdir -p \"$(dirname '{dest}')\"; cat > '{dest}.tmp.$$'; {chmod}mv -f '{dest}.tmp.$$' '{dest}'"
+        "set -e; t='{dest}.tmp.'$$; trap 'rm -f \"$t\"' EXIT; \
+         mkdir -p \"$(dirname '{dest}')\"; cat > \"$t\"; \
+         [ \"$(wc -c < \"$t\" | tr -d ' \\t\\r\\n')\" -eq {expected} ]; \
+         chmod {mode} \"$t\"; mv -f \"$t\" '{dest}'"
     );
-    ssh_exec(target, &cmd, Some(bytes))?;
-    Ok(())
+    remote_run(target, &cmd, bytes, timeout).map(drop)
 }
 
-fn ssh_exec(
-    ssh_target: &str,
+fn remote_run(
+    target: &str,
     remote_cmd: &str,
-    stdin_bytes: Option<&[u8]>,
+    input: &[u8],
+    timeout: Duration,
 ) -> Result<String, String> {
-    let mut cmd = Command::new("ssh");
-    cmd.args([
-        "-T",
-        "-o",
-        "BatchMode=yes",
-        "-o",
-        "ConnectTimeout=6",
-        "--",
-        ssh_target,
-        remote_cmd,
-    ])
-    .stdout(Stdio::piped())
-    .stderr(Stdio::piped());
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
+    let out = ssh_exec(target, remote_cmd, input, timeout, 6, false)?;
+    if out.success {
+        Ok(out.stdout)
+    } else {
+        Err(format!("ssh failed on {target}: {}", out.stderr.trim()))
     }
-    let mut child = cmd.spawn().map_err(|e| format!("failed to run ssh: {e}"))?;
-    if let (Some(bytes), Some(mut stdin)) = (stdin_bytes, child.stdin.take()) {
-        stdin
-            .write_all(bytes)
-            .map_err(|e| format!("ssh stdin write failed: {e}"))?;
-    }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("ssh wait failed: {e}"))?;
-    if !out.status.success() {
-        return Err(format!(
-            "ssh failed on {ssh_target}: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Append a `[hosts.<host>]` entry (never rewriting existing text or comments).
 fn ensure_host_registered(
     paths: &AppPaths,
     host: &str,
-    ssh_target: &str,
+    target: &str,
     remote_bin: &str,
     remote_os: &str,
-) -> Result<bool, String> {
+) -> std::io::Result<bool> {
     if !paths.config_file.is_file() {
-        if let Some(p) = paths.config_file.parent() {
-            fs::create_dir_all(p).map_err(|e| e.to_string())?;
-        }
-        fs::write(&paths.config_file, render_starter_config(&hostname(), &[]))
-            .map_err(|e| e.to_string())?;
+        write_starter_config(paths, &hostname(), &[])?;
     }
-    let mut cfg = fs::read_to_string(&paths.config_file).map_err(|e| e.to_string())?;
+    let mut cfg = fs::read_to_string(&paths.config_file)?;
     if toml::from_str::<UserConfig>(&cfg).is_ok_and(|c| c.hosts.contains_key(host)) {
         return Ok(false);
     }
-    let key = if host
-        .bytes()
-        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-    {
-        host.to_owned()
-    } else {
-        format!("\"{host}\"")
-    };
-    if !cfg.ends_with('\n') {
+    if !cfg.is_empty() && !cfg.ends_with('\n') {
+        cfg.push('\n');
+    }
+    if !cfg.is_empty() && !cfg.ends_with("\n\n") {
         cfg.push('\n');
     }
     let _ = write!(
         cfg,
-        "\n[hosts.{key}]\nssh = \"{ssh_target}\"\nbin = \"{remote_bin}\"\nrole = \"peer\"\n"
+        "[hosts.\"{host}\"]\nssh = '{target}'\nbin = '{remote_bin}'\nrole = \"peer\"\n"
     );
     if remote_os != "unknown" {
         let _ = writeln!(cfg, "tags = [\"{remote_os}\"]");
     }
-    fs::write(&paths.config_file, cfg).map_err(|e| e.to_string())?;
+    fs::write(&paths.config_file, cfg)?;
     Ok(true)
 }
 
-fn extract_routier_version(raw: &str) -> Option<String> {
-    raw.lines().find_map(|line| {
-        let idx = line.find("routier ")?;
-        let ver = line[idx + 8..].split_whitespace().next()?;
-        ver.starts_with(|c: char| c.is_ascii_digit())
-            .then(|| ver.to_owned())
-    })
+pub fn extract_routier_version(raw: &str) -> Option<String> {
+    let parse_line = |s: &str| {
+        s.rsplit_once("routier ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .filter(|w| w.starts_with(|c: char| c.is_ascii_digit()))
+            .map(str::to_owned)
+    };
+    raw.lines()
+        .rev()
+        .filter_map(|l| l.rsplit_once("ROUTIER_VER ").map(|(_, rest)| rest))
+        .find_map(parse_line)
+        .or_else(|| raw.lines().rev().find_map(parse_line))
 }
 
 /// Normalize `uname -sm` output (scanning every line so MOTD/OSC banners are ignored).
 pub fn parse_uname_sm(raw: &str) -> (&'static str, &'static str) {
     for line in raw.lines() {
-        let t = line.trim();
-        let slice = t
-            .find("ROUTIER_UNAME ")
-            .map_or(t, |i| &t[i + "ROUTIER_UNAME ".len()..]);
-        let mut p = slice.split_whitespace();
+        let uname = line
+            .split_once("ROUTIER_UNAME ")
+            .map_or(line, |(_, rest)| rest);
+        let mut p = uname.split_whitespace();
         let os = match p.next().unwrap_or("") {
             "Linux" => "linux",
             "Darwin" => "macos",

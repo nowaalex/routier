@@ -166,6 +166,23 @@ pub struct UserToolSpec {
     pub remove: bool,
 }
 
+impl From<&PackToolSpec> for UserToolSpec {
+    fn from(s: &PackToolSpec) -> Self {
+        let s = s.clone();
+        Self {
+            group: s.group,
+            bin: s.bin,
+            aka: s.aka,
+            probe: s.probe,
+            version_cmd: None,
+            core: s.core,
+            os: s.os,
+            when: s.when,
+            remove: s.remove,
+        }
+    }
+}
+
 /// Per-OS executable/path overrides for a tool.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -427,6 +444,12 @@ pub struct HostConfig {
     pub avoid: Vec<String>,
     #[serde(default)]
     pub probes: IndexMap<EntityId, String>,
+}
+
+impl HostConfig {
+    pub fn role(&self) -> &str {
+        self.role.as_deref().unwrap_or("dev")
+    }
 }
 
 /// Declarative doctor rule: one typed `FactKey`, one required discriminated `DoctorAssert`.

@@ -11,6 +11,7 @@ pub mod intent;
 pub mod merge;
 pub mod model;
 pub mod pick;
+pub mod snapshot;
 pub mod types;
 pub mod validate;
 pub mod wire;

@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -10,7 +9,8 @@ use tempfile::NamedTempFile;
 
 use routier_core::facts::{GpuInfo, HostFacts, ToolStatus};
 
-pub const CACHE_FORMAT_VERSION: u32 = 1;
+/// Bump to orphan every older cache file after an incompatible change.
+const CACHE_DIR_VERSION: &str = "v2";
 
 /// Atomic JSON write using a same-directory temporary file.
 pub fn write_json_atomic<T: Serialize>(path: &Path, data: &T) -> std::io::Result<()> {
@@ -38,69 +38,42 @@ pub fn read_json_best_effort<T: DeserializeOwned>(path: &Path) -> Option<T> {
     serde_json::from_str(&raw).ok()
 }
 
+/// Cached value, or the default when missing, unreadable, or bypassed by `--fresh`.
+pub fn load_cache<T: DeserializeOwned + Default>(path: &Path, fresh: bool) -> T {
+    let cached = (!fresh).then(|| read_json_best_effort(path)).flatten();
+    cached.unwrap_or_default()
+}
+
 pub fn now_unix() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs())
 }
 
-/// Keyed version cache entry: invalidated whenever resolved path, file size,
-/// mtime (`!=`), or shim status changes (handles Nix store paths & preserved mtimes).
+/// True when `ts` is non-zero and strictly within `ttl` seconds of `now`.
+pub fn is_fresh(ts: u64, now: u64, ttl: u64) -> bool {
+    ts > 0 && now.saturating_sub(ts) < ttl
+}
+
+/// Version probe result, valid while `stamp` (path, size, mtime, probe command) still matches.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CachedVersionEntry {
-    pub resolved_path: String,
-    pub size: u64,
-    pub mtime_ns: i128,
-    pub is_shim: bool,
-    #[serde(default)]
-    pub cmd_sig: String,
+pub struct CachedVersion {
+    pub stamp: String,
     pub status: ToolStatus,
     pub version: Option<String>,
     pub checked_at: u64,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct VersionCache {
-    pub format: u32,
-    pub entries: BTreeMap<String, CachedVersionEntry>,
-}
-
-impl Default for VersionCache {
-    fn default() -> Self {
-        Self {
-            format: CACHE_FORMAT_VERSION,
-            entries: BTreeMap::new(),
-        }
-    }
-}
-
 /// Cached static GPU detection result (avoids waking sleeping dGPUs or slow OS queries).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GpuCache {
-    pub format: u32,
-    pub machine_id: String,
     pub gpus: Vec<GpuInfo>,
     pub collected_at: u64,
 }
 
-/// Cached TTL results for custom probes (keeps warm runs subprocess-free).
+/// Cached custom probe value (keeps warm runs subprocess-free within its TTL).
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ProbeTtlCache {
-    pub format: u32,
-    pub entries: BTreeMap<String, CachedProbeEntry>,
-}
-
-impl Default for ProbeTtlCache {
-    fn default() -> Self {
-        Self {
-            format: CACHE_FORMAT_VERSION,
-            entries: BTreeMap::new(),
-        }
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct CachedProbeEntry {
+pub struct CachedProbe {
     pub value: String,
     pub checked_at: u64,
 }
@@ -108,65 +81,38 @@ pub struct CachedProbeEntry {
 /// Cached remote host snapshot stored locally for offline fallback.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RemoteHostCache {
-    pub format: u32,
     pub received_at: u64,
-    #[serde(default)]
     pub routier_version: Option<String>,
     pub facts: HostFacts,
 }
 
-/// Negative cache entry remembering both timestamp and last error reason.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UnreachableEntry {
+/// Negative cache entry: last failure of a host, so repeated invocations don't stall.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Unreachable {
     pub at: u64,
-    #[serde(default)]
     pub error: String,
-}
-
-/// Short negative cache (60s) of unreachable hosts so repeated invocations don't stall.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-pub struct UnreachableCache {
-    pub hosts: BTreeMap<String, UnreachableEntry>,
 }
 
 /// Cache directory layout helper.
 #[derive(Debug, Clone)]
-pub struct CachePaths {
-    pub dir: PathBuf,
-}
+pub struct CachePaths(PathBuf);
 
 impl CachePaths {
-    pub fn new(dir: PathBuf) -> Self {
-        Self { dir }
+    pub fn new(dir: &Path) -> Self {
+        Self(dir.join(CACHE_DIR_VERSION))
     }
 
-    pub fn versions(&self, machine_id: &str) -> PathBuf {
-        self.dir.join(format!("versions-{machine_id}.json"))
-    }
-
-    pub fn gpu(&self, machine_id: &str) -> PathBuf {
-        self.dir.join(format!("gpu-{machine_id}.json"))
-    }
-
-    pub fn probes(&self, machine_id: &str) -> PathBuf {
-        self.dir.join(format!("probes-{machine_id}.json"))
-    }
-
-    pub fn remote(&self, host: &str) -> PathBuf {
-        let safe: String = host
-            .chars()
-            .map(|c| {
-                if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
-                    c
-                } else {
-                    '_'
-                }
-            })
-            .collect();
-        self.dir.join(format!("remote-{safe}.json"))
+    /// `key` is a machine ID or a validated `HostId`, so it is always filename-safe.
+    pub fn file(&self, kind: &str, key: &str) -> PathBuf {
+        self.0.join(format!("{kind}-{key}.json"))
     }
 
     pub fn unreachable(&self) -> PathBuf {
-        self.dir.join("unreachable.json")
+        self.0.join("unreachable.json")
+    }
+
+    /// Legacy v1 path (`<cache_dir>/remote-<host>.json`) for seamless offline upgrades.
+    pub fn legacy_remote(&self, host: &str) -> Option<PathBuf> {
+        Some(self.0.parent()?.join(format!("remote-{host}.json")))
     }
 }

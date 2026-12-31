@@ -1,22 +1,14 @@
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use versions::Versioning;
 
-use crate::facts::{HostFacts, RepoContext, ToolObservation, matches_when};
-use crate::model::{DoctorAssert, DoctorRule, DoctorSeverity, HostConfig};
+use crate::facts::{HostFacts, RepoContext, matches_when};
+use crate::model::{DoctorAssert, DoctorRule, DoctorSeverity};
+use crate::snapshot::HostSnapshot;
 use crate::types::EntityId;
-
-/// Snapshot of a host (online/offline) passed into the pure doctor evaluator.
-#[derive(Debug, Clone)]
-pub struct HostDoctorSnapshot {
-    pub host: String,
-    pub online: bool,
-    pub facts: Option<HostFacts>,
-    pub config: HostConfig,
-}
 
 /// Single diagnostic finding from `routier doctor`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -41,137 +33,113 @@ pub struct DoctorReport {
 /// Evaluate all declarative doctor rules across the fleet snapshots.
 pub fn evaluate_doctor(
     rules: &IndexMap<EntityId, DoctorRule>,
-    hosts: &[HostDoctorSnapshot],
+    hosts: &[HostSnapshot],
     repo: &RepoContext,
 ) -> DoctorReport {
-    let (mut online, mut offline, mut findings, mut checks_run) =
-        (Vec::new(), Vec::new(), Vec::new(), 0usize);
+    let (mut offline, mut findings, mut checks_run) = (Vec::new(), Vec::new(), 0usize);
+    let mut up: Vec<(&HostSnapshot, &HostFacts)> = Vec::new();
+    let mut error = |rule: String, message: String| {
+        findings.push(DoctorFinding {
+            rule,
+            severity: DoctorSeverity::Error,
+            message,
+            fix: None,
+        });
+    };
 
     for snap in hosts {
-        if let Some(facts) = snap.facts.as_ref().filter(|_| snap.online) {
-            online.push(snap.host.clone());
-            for (probe, want) in &snap.config.probes {
-                checks_run += 1;
-                let got = facts
-                    .probes
-                    .get(probe.as_str())
-                    .map_or("unset", String::as_str);
-                if got != want {
-                    findings.push(DoctorFinding {
-                        rule: format!("host.{}.probe.{probe}", snap.host),
-                        severity: DoctorSeverity::Error,
-                        message: format!("probe {probe} on {}={got} (want {want})", snap.host),
-                        fix: None,
-                    });
-                }
+        let host = &snap.host;
+        let Some(facts) = snap.facts.as_ref().filter(|_| snap.online) else {
+            offline.push(host.clone());
+            error("reachability".to_owned(), format!("offline: {host}"));
+            continue;
+        };
+        up.push((snap, facts));
+        for (probe, want) in &snap.config.probes {
+            checks_run += 1;
+            let got = facts.probes.get(&**probe).map_or("unset", String::as_str);
+            if got != want {
+                error(
+                    format!("host.{host}.probe.{probe}"),
+                    format!("probe {probe} on {host}={got} (want {want})"),
+                );
             }
-        } else {
-            offline.push(snap.host.clone());
-            findings.push(DoctorFinding {
-                rule: "reachability".to_owned(),
-                severity: DoctorSeverity::Error,
-                message: format!("offline: {}", snap.host),
-                fix: None,
-            });
         }
     }
 
     for (rule_id, rule) in rules {
-        let applicable: Vec<(&HostDoctorSnapshot, &HostFacts)> = hosts
+        let fact = rule.fact.as_str();
+        let values: BTreeMap<&str, Option<String>> = up
             .iter()
-            .filter_map(|s| {
-                (s.online && matches_scope(rule, s, repo))
-                    .then(|| s.facts.as_ref().map(|f| (s, f)))
-                    .flatten()
-            })
+            .filter(|(s, f)| in_scope(rule, s, f, repo))
+            .map(|(s, f)| (s.host.as_str(), extract_fact(f, fact)))
             .collect();
-        if applicable.is_empty() {
+        if values.is_empty() {
             continue;
         }
         checks_run += 1;
-        let fact_str = rule.fact.as_str();
-        let mut add = |msg: String| {
+        let secret = fact.starts_with("env.");
+        let is_tool = fact.starts_with("tool.");
+        let mut add = |message: String| {
             findings.push(DoctorFinding {
-                rule: rule_id.as_str().to_owned(),
+                rule: rule_id.to_string(),
                 severity: rule.severity,
-                message: msg,
+                message,
                 fix: rule.fix.clone(),
             });
         };
-
-        match &rule.assert {
-            DoctorAssert::SameFleet => {
-                let vals: BTreeMap<&str, String> = applicable
-                    .iter()
-                    .map(|(s, f)| {
-                        (
-                            s.host.as_str(),
-                            extract_fact(f, fact_str).unwrap_or_else(|| "unset".to_owned()),
-                        )
-                    })
-                    .collect();
-                let uniq: BTreeSet<&str> = vals.values().map(String::as_str).collect();
-                if uniq.len() == 1 && uniq.contains("unset") {
-                    add(format!(
-                        "fact '{fact_str}' is unset on all hosts (check for typo or missing tool/probe)"
-                    ));
-                } else if uniq.len() > 1 {
-                    let detail = if fact_str.starts_with("env.") {
-                        "values differ across hosts".to_owned()
-                    } else {
-                        vals.iter()
-                            .map(|(h, v)| format!("{h}={v}"))
-                            .collect::<Vec<_>>()
-                            .join(" | ")
-                    };
-                    add(format!("drift {fact_str}: {detail}"));
-                }
+        if rule.assert == DoctorAssert::SameFleet {
+            if values.values().all(Option::is_none) {
+                add(format!(
+                    "fact '{fact}' is unset on all hosts (check for typo or missing tool/probe)"
+                ));
+            } else if let Some(detail) = drift(&values) {
+                let detail = if secret {
+                    "values differ across hosts"
+                } else {
+                    &detail
+                };
+                add(format!("drift {fact}: {detail}"));
             }
-            DoctorAssert::Present { value: want } => {
-                for (s, f) in &applicable {
-                    let present = extract_fact(f, fact_str)
-                        .as_deref()
-                        .is_some_and(|v| !v.is_empty() && v != "no");
-                    if *want != present {
+            continue;
+        }
+        for (host, val) in &values {
+            let got = val.as_deref().unwrap_or("");
+            let shown = if got.is_empty() { "unset" } else { got };
+            let cmp = |bound: &str| {
+                let v = val.as_deref()?;
+                if is_tool {
+                    compare_versions(v, bound)
+                } else {
+                    compare_numbers(v, bound)
+                }
+            };
+            match &rule.assert {
+                DoctorAssert::SameFleet => {}
+                DoctorAssert::Present { value: want } => {
+                    if *want == (got.is_empty() || got == "no") {
                         let prefix = if *want { "missing" } else { "unexpected" };
-                        add(format!("{prefix} {fact_str} on {}", s.host));
+                        add(format!("{prefix} {fact} on {host}"));
                     }
                 }
-            }
-            DoctorAssert::Eq { value: want } => {
-                for (s, f) in &applicable {
-                    let val = extract_fact(f, fact_str);
-                    let got = val.as_deref().unwrap_or("");
+                DoctorAssert::Eq { value: want } => {
                     if got != want {
-                        let disp = if got.is_empty() { "unset" } else { got };
-                        let msg = if fact_str.starts_with("env.") {
-                            format!(
-                                "env {fact_str} mismatch on {} ({})",
-                                s.host,
-                                if got.is_empty() { "unset" } else { "differs" }
-                            )
+                        add(if secret {
+                            let state = if got.is_empty() { "unset" } else { "differs" };
+                            format!("env {fact} mismatch on {host} ({state})")
                         } else {
-                            format!("{fact_str} on {}={disp} (want {want})", s.host)
-                        };
-                        add(msg);
+                            format!("{fact} on {host}={shown} (want {want})")
+                        });
                     }
                 }
-            }
-            DoctorAssert::Min { value: bound } | DoctorAssert::Max { value: bound } => {
-                let is_min = matches!(rule.assert, DoctorAssert::Min { .. });
-                let op = if is_min { ">=" } else { "<=" };
-                for (s, f) in &applicable {
-                    let val = extract_fact(f, fact_str);
-                    let ok = val.as_deref().is_some_and(|g| {
-                        compare_values(g, bound)
-                            .is_some_and(|o| if is_min { o.is_ge() } else { o.is_le() })
-                    });
-                    if !ok {
-                        add(format!(
-                            "{fact_str} on {}={} (want {op} {bound})",
-                            s.host,
-                            val.as_deref().unwrap_or("unset")
-                        ));
+                DoctorAssert::Min { value } => {
+                    if !cmp(value).is_some_and(Ordering::is_ge) {
+                        add(format!("{fact} on {host}={shown} (want >= {value})"));
+                    }
+                }
+                DoctorAssert::Max { value } => {
+                    if !cmp(value).is_some_and(Ordering::is_le) {
+                        add(format!("{fact} on {host}={shown} (want <= {value})"));
                     }
                 }
             }
@@ -181,99 +149,92 @@ pub fn evaluate_doctor(
     // When no explicit [doctor.*] rules are configured on a multi-host fleet, surface
     // advisory drift warnings for core language toolchains so agents never mistake
     // "0 rules" for "all toolchains in sync".
-    if rules.is_empty() && online.len() > 1 {
+    if rules.is_empty() {
         for tool in ["rustc", "cargo", "go", "node", "python3"] {
             let fact = format!("tool.{tool}.version");
-            let vals: BTreeMap<&str, String> = hosts
+            let values = up
                 .iter()
-                .filter_map(|s| {
-                    let f = s.facts.as_ref().filter(|_| s.online)?;
-                    extract_fact(f, &fact).map(|v| (s.host.as_str(), v))
-                })
+                .map(|(s, f)| (s.host.as_str(), extract_fact(f, &fact)))
+                .filter(|(_, v)| v.is_some())
                 .collect();
-            let uniq: BTreeSet<&str> = vals.values().map(String::as_str).collect();
-            if vals.len() > 1 && uniq.len() > 1 {
-                let detail = vals
-                    .iter()
-                    .map(|(h, v)| format!("{h}={v}"))
-                    .collect::<Vec<_>>()
-                    .join(" | ");
-                findings.push(DoctorFinding {
-                    rule: "advisory.core-drift".to_owned(),
-                    severity: DoctorSeverity::Warn,
-                    message: format!("drift {fact}: {detail}"),
-                    fix: None,
-                });
-            }
+            findings.extend(drift(&values).map(|detail| DoctorFinding {
+                rule: "advisory.core-drift".to_owned(),
+                severity: DoctorSeverity::Warn,
+                message: format!("drift {fact}: {detail}"),
+                fix: None,
+            }));
         }
     }
 
     DoctorReport {
         ok: !findings.iter().any(|f| f.severity == DoctorSeverity::Error),
         checks_run,
-        online,
+        online: up.iter().map(|(s, _)| s.host.clone()).collect(),
         offline,
         findings,
     }
 }
 
-fn matches_scope(rule: &DoctorRule, snap: &HostDoctorSnapshot, repo: &RepoContext) -> bool {
-    if let Some(sc) = &rule.scope
-        && ((!sc.hosts.is_empty() && !sc.hosts.iter().any(|h| h.as_str() == snap.host))
-            || sc.exclude_hosts.iter().any(|h| h.as_str() == snap.host)
-            || !sc.tags.iter().all(|t| snap.config.tags.contains(t)))
-    {
-        return false;
-    }
-    rule.when.as_ref().is_none_or(|w| {
-        snap.facts
-            .as_ref()
-            .is_some_and(|f| matches_when(w, f, repo))
+/// `host=value | ...` listing when at least two hosts disagree.
+fn drift(values: &BTreeMap<&str, Option<String>>) -> Option<String> {
+    let first = values.values().next()?;
+    values.values().any(|v| v != first).then(|| {
+        let pairs = values
+            .iter()
+            .map(|(h, v)| format!("{h}={}", v.as_deref().unwrap_or("unset")));
+        pairs.collect::<Vec<_>>().join(" | ")
     })
+}
+
+fn in_scope(rule: &DoctorRule, snap: &HostSnapshot, facts: &HostFacts, repo: &RepoContext) -> bool {
+    rule.scope.as_ref().is_none_or(|sc| {
+        (sc.hosts.is_empty() || sc.hosts.iter().any(|h| **h == *snap.host))
+            && !sc.exclude_hosts.iter().any(|h| **h == *snap.host)
+            && sc.tags.iter().all(|t| snap.has_tag(t))
+    }) && rule
+        .when
+        .as_ref()
+        .is_none_or(|w| matches_when(w, facts, repo))
 }
 
 /// Extract a named fact string from `HostFacts`.
 pub fn extract_fact(facts: &HostFacts, fact_key: &str) -> Option<String> {
-    if let Some(rest) = fact_key.strip_prefix("tool.") {
-        if let Some(id) = rest.strip_suffix(".version") {
-            return facts
-                .tools
-                .get(id)
-                .filter(|o| o.is_available())
-                .map(|o| o.version.clone().unwrap_or_else(|| "yes".to_owned()));
-        }
-        if let Some(id) = rest.strip_suffix(".present") {
-            let ok = facts
-                .tools
-                .get(id)
-                .is_some_and(ToolObservation::is_available);
-            return Some(if ok { "yes" } else { "no" }.to_owned());
-        }
-    }
-    if let Some(k) = fact_key.strip_prefix("probe.") {
-        return facts.probes.get(k).cloned();
-    }
-    if let Some(k) = fact_key.strip_prefix("sysctl.") {
-        return facts.sysctls.get(k).cloned();
-    }
-    if let Some(k) = fact_key.strip_prefix("env.") {
-        return facts.env_vars.get(k).cloned();
-    }
-    match fact_key {
-        "hw.os" => Some(facts.os.clone()),
-        "hw.arch" => Some(facts.arch.clone()),
-        "hw.threads" => Some(facts.hw.threads.to_string()),
-        "hw.mem_gib" => Some(format!("{:.1}", facts.hw.mem_gib)),
+    let (kind, key) = fact_key.split_once('.')?;
+    match (kind, key) {
+        ("probe", _) => facts.probes.get(key).cloned(),
+        ("sysctl", _) => facts.sysctls.get(key).cloned(),
+        ("env", _) => facts.env_vars.get(key).cloned(),
+        ("tool", _) => match key.rsplit_once('.')? {
+            (id, "version") => facts.tool(id).and_then(|o| o.version.clone()),
+            (id, "present") => Some(if facts.has(id) { "yes" } else { "no" }.to_owned()),
+            _ => None,
+        },
+        ("hw", "os") => Some(facts.os.clone()),
+        ("hw", "arch") => Some(facts.arch.clone()),
+        ("hw", "threads") => Some(facts.hw.threads.to_string()),
+        ("hw", "mem_gib") => Some(format!("{:.1}", facts.hw.mem_gib)),
         _ => None,
     }
 }
 
 /// Return true when version `a` is strictly greater than version `b`.
 pub fn is_version_greater(a: &str, b: &str) -> bool {
-    compare_values(a, b).is_some_and(Ordering::is_gt)
+    compare_versions(a, b).is_some_and(Ordering::is_gt)
 }
 
-fn compare_values(a: &str, b: &str) -> Option<Ordering> {
+fn compare_versions(a: &str, b: &str) -> Option<Ordering> {
+    fn norm(s: &str) -> Option<&str> {
+        let tok = s.split_whitespace().next()?;
+        Some(
+            tok.strip_prefix('v')
+                .filter(|r| r.starts_with(|c: char| c.is_ascii_digit()))
+                .unwrap_or(tok),
+        )
+    }
+    Some(Versioning::new(norm(a)?)?.cmp(&Versioning::new(norm(b)?)?))
+}
+
+fn compare_numbers(a: &str, b: &str) -> Option<Ordering> {
     let (a, b) = (a.trim(), b.trim());
     if let (Ok(ai), Ok(bi)) = (a.parse::<i64>(), b.parse::<i64>()) {
         return Some(ai.cmp(&bi));
@@ -281,5 +242,5 @@ fn compare_values(a: &str, b: &str) -> Option<Ordering> {
     if let (Ok(af), Ok(bf)) = (a.parse::<f64>(), b.parse::<f64>()) {
         return af.partial_cmp(&bf);
     }
-    Some(Versioning::new(a)?.cmp(&Versioning::new(b)?))
+    compare_versions(a, b)
 }

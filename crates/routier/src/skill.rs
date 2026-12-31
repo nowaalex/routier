@@ -1,11 +1,13 @@
 use std::fmt::Write as _;
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use routier_core::merge::CompiledCatalog;
 use routier_core::model::UserConfig;
 
-use crate::config::home_dir;
+use crate::config::{home_dir, list_dir};
+use crate::ssh::{configured_host_order, resolve_local_host_key};
 
 const AGENT_BASES: &[(&str, &str)] = &[
     ("agents", ".agents"),
@@ -17,44 +19,27 @@ const AGENT_BASES: &[(&str, &str)] = &[
     ("windsurf", ".codeium/windsurf"),
 ];
 
-fn skill_dir(home: &Path, rel: &str) -> PathBuf {
-    home.join(rel).join("skills").join("routier")
+fn skill_dir(base: &Path) -> PathBuf {
+    base.join("skills").join("routier")
 }
 
 /// Generate a compact, tailored `SKILL.md` reflecting active intents & fleet mode.
 pub fn generate_skill_md(catalog: &CompiledCatalog, user: &UserConfig, local_host: &str) -> String {
-    let intent_list = catalog
-        .intents
-        .keys()
-        .map(|i| format!("`{i}`"))
-        .collect::<Vec<_>>()
-        .join(", ");
-
-    let mut host_names: Vec<String> = user
-        .fleet
-        .hosts
-        .iter()
-        .map(|id| id.as_str().to_owned())
-        .collect();
-    for k in user.hosts.keys() {
-        let s = k.as_str().to_owned();
-        if !host_names.contains(&s) {
-            host_names.push(s);
-        }
-    }
-    let multi = host_names.len() > 1;
-    let scope = if multi {
-        format!(
-            "plus host roles and caveats across {}",
-            host_names.join(", ")
+    let intents: Vec<String> = catalog.intents.keys().map(|i| format!("`{i}`")).collect();
+    let intent_list = intents.join(", ");
+    let local = resolve_local_host_key(user, local_host);
+    let hosts = configured_host_order(user, &local);
+    let multi = hosts.len() > 1;
+    let (scope, has_suffix) = if multi {
+        (
+            format!("plus host roles and caveats across {}", hosts.join(", ")),
+            " across all configured hosts (supports aliases)",
         )
     } else {
-        format!("plus hardware capabilities on {local_host}")
-    };
-    let has_suffix = if multi {
-        " across all configured hosts (supports aliases)"
-    } else {
-        " (supports aliases)"
+        (
+            format!("plus hardware capabilities on {local}"),
+            " (supports aliases)",
+        )
     };
 
     let mut out = format!(
@@ -88,32 +73,15 @@ pub fn generate_skill_md(catalog: &CompiledCatalog, user: &UserConfig, local_hos
 
 /// Auto-detect existing coding-agent skill directories under `home`.
 pub fn detect_installed_agent_dirs(home: &Path) -> Vec<PathBuf> {
-    let mut dirs = vec![skill_dir(home, ".agents")];
-    for (_, rel) in &AGENT_BASES[1..] {
-        if home.join(rel).is_dir() {
-            let target = skill_dir(home, rel);
-            if !dirs.contains(&target) {
-                dirs.push(target);
-            }
-        }
-    }
-    if let Ok(rd) = fs::read_dir(home) {
-        let mut extra: Vec<PathBuf> = rd
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                (p.is_dir() && e.file_name().to_str()?.starts_with(".claude-"))
-                    .then(|| p.join("skills").join("routier"))
-            })
-            .collect();
-        extra.sort();
-        for t in extra {
-            if !dirs.contains(&t) {
-                dirs.push(t);
-            }
-        }
-    }
-    dirs
+    let profiles = list_dir(home).filter(|(name, _)| name.starts_with(".claude-"));
+    let mut profiles: Vec<PathBuf> = profiles.map(|(_, path)| path).collect();
+    profiles.sort();
+    let known = AGENT_BASES[1..].iter().map(|(_, rel)| home.join(rel));
+    let present = known.chain(profiles).filter(|base| base.is_dir());
+    std::iter::once(home.join(".agents"))
+        .chain(present)
+        .map(|base| skill_dir(&base))
+        .collect()
 }
 
 /// Resolve target skill directories for the selected `--agent` mode or `--dir`.
@@ -121,18 +89,21 @@ pub fn skill_target_dirs(agent: &str, custom_dir: Option<&Path>) -> Result<Vec<P
     if let Some(dir) = custom_dir {
         return Ok(vec![dir.to_path_buf()]);
     }
-    let home = home_dir().ok_or_else(|| "could not resolve home directory".to_owned())?;
-    match agent {
-        "auto" => Ok(detect_installed_agent_dirs(&home)),
-        "all" => Ok(AGENT_BASES[..6].iter().map(|(_, r)| skill_dir(&home, r)).collect()),
-        other => AGENT_BASES
-            .iter()
-            .find(|(k, _)| *k == other)
-            .map(|(_, r)| vec![skill_dir(&home, r)])
-            .ok_or_else(|| {
+    let home = home_dir().ok_or("could not resolve home directory")?;
+    let bases = match agent {
+        "auto" => return Ok(detect_installed_agent_dirs(&home)),
+        "all" => &AGENT_BASES[..6],
+        other => {
+            let one = AGENT_BASES.iter().find(|(name, _)| *name == other);
+            std::slice::from_ref(one.ok_or_else(|| {
                 format!("unknown agent '{other}' (expected: auto, agents, claude, codex, gemini, opencode, cursor, windsurf, all)")
-            }),
-    }
+            })?)
+        }
+    };
+    Ok(bases
+        .iter()
+        .map(|(_, rel)| skill_dir(&home.join(rel)))
+        .collect())
 }
 
 /// Write `SKILL.md` into every selected target directory (copy with version stamp).
@@ -152,48 +123,19 @@ pub fn install_skill(
     Ok(installed)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum SkillCheckState {
-    UpToDate,
-    Stale,
-    Missing,
-}
-
-/// Verify whether installed `SKILL.md` targets are up-to-date.
-pub fn check_installed_skills(
-    expected: &str,
-    agent: &str,
-    custom_dir: Option<&Path>,
-) -> Result<Vec<(PathBuf, SkillCheckState)>, String> {
-    let mut out = Vec::new();
-    for dir in skill_target_dirs(agent, custom_dir)? {
-        let dest = dir.join("SKILL.md");
-        let st = match fs::read_to_string(&dest) {
-            Ok(existing) if existing == expected => SkillCheckState::UpToDate,
-            Ok(_) => SkillCheckState::Stale,
-            Err(_) => SkillCheckState::Missing,
-        };
-        out.push((dest, st));
-    }
-    Ok(out)
-}
-
 /// Print skill freshness rows and return `true` iff every target is up-to-date.
 pub fn print_skill_check(expected: &str, agent: &str, dir: Option<&Path>) -> Result<bool, String> {
     let mut all_ok = true;
-    for (path, st) in check_installed_skills(expected, agent, dir)? {
-        let label = match st {
-            SkillCheckState::UpToDate => "ok   ",
-            SkillCheckState::Stale => {
+    for dir in skill_target_dirs(agent, dir)? {
+        let dest = dir.join("SKILL.md");
+        let label = match fs::read_to_string(&dest) {
+            Ok(text) if text == expected => "ok   ",
+            other => {
                 all_ok = false;
-                "stale"
-            }
-            SkillCheckState::Missing => {
-                all_ok = false;
-                "miss "
+                if other.is_ok() { "stale" } else { "miss " }
             }
         };
-        println!("{label} {}", path.display());
+        let _ = writeln!(io::stdout(), "{label} {}", dest.display());
     }
     Ok(all_ok)
 }

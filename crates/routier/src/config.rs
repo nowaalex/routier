@@ -1,4 +1,3 @@
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -8,9 +7,9 @@ use thiserror::Error;
 use routier_core::facts::RepoContext;
 use routier_core::merge::{CompiledCatalog, LayerTrust, PackLayer, compile_catalog};
 use routier_core::model::{PackFile, RepoConfig, UserConfig};
-use routier_core::validate::{LeakScanContext, ValidationSeverity, validate_pack};
+use routier_core::validate::{LeakScanContext, validate_pack};
 
-use crate::builtins::{DEFAULT_PACK_IDS, load_builtin_pack};
+use crate::builtins::{BUILTIN_PACK_SOURCES, load_builtin_pack};
 use crate::cache::CachePaths;
 use crate::trust::TrustStore;
 
@@ -72,7 +71,7 @@ impl AppPaths {
     }
 
     pub fn cache(&self) -> CachePaths {
-        CachePaths::new(self.cache_dir.clone())
+        CachePaths::new(&self.cache_dir)
     }
 }
 
@@ -82,17 +81,10 @@ pub struct LoadedEnv {
     pub paths: AppPaths,
     pub user: UserConfig,
     pub catalog: CompiledCatalog,
+    pub repo_root: Option<PathBuf>,
     pub repo_ctx: RepoContext,
     pub config_warning: Option<String>,
     pub untrusted_repo_notice: Option<String>,
-}
-
-pub fn load_environment(cwd: &Path) -> Result<LoadedEnv, ConfigError> {
-    load_environment_inner(cwd, false)
-}
-
-pub fn load_environment_lenient(cwd: &Path) -> Result<LoadedEnv, ConfigError> {
-    load_environment_inner(cwd, true)
 }
 
 fn read_str(path: &Path) -> Result<String, ConfigError> {
@@ -102,7 +94,9 @@ fn read_str(path: &Path) -> Result<String, ConfigError> {
     })
 }
 
-fn load_environment_inner(cwd: &Path, lenient: bool) -> Result<LoadedEnv, ConfigError> {
+/// Load config, packs, and the trusted repo config. `lenient` (used by `_rpc`) degrades
+/// config errors to a warning so an outdated peer still answers.
+pub fn load_environment(cwd: &Path, lenient: bool) -> Result<LoadedEnv, ConfigError> {
     let paths = AppPaths::discover()?;
     let mut config_warning = None;
 
@@ -127,10 +121,8 @@ fn load_environment_inner(cwd: &Path, lenient: bool) -> Result<LoadedEnv, Config
         UserConfig::default()
     };
 
-    let pack_refs: Vec<String> = user
-        .packs
-        .clone()
-        .unwrap_or_else(|| DEFAULT_PACK_IDS.iter().map(|s| (*s).to_owned()).collect());
+    let default_packs = BUILTIN_PACK_SOURCES.iter().map(|(id, _)| (*id).to_owned());
+    let pack_refs = (user.packs.clone()).unwrap_or_else(|| default_packs.collect());
     let mut owned_packs: Vec<(String, LayerTrust, PackFile)> = Vec::new();
     for pref in &pack_refs {
         if let Some(res) = load_builtin_pack(pref) {
@@ -143,16 +135,27 @@ fn load_environment_inner(cwd: &Path, lenient: bool) -> Result<LoadedEnv, Config
         }
         let cand = expand_tilde(pref, &paths.config_dir);
         if cand.is_file() {
-            let pack: PackFile =
-                toml::from_str(&read_str(&cand)?).map_err(|e| ConfigError::Toml {
+            let pack = match read_str(&cand).and_then(|raw| {
+                toml::from_str::<PackFile>(&raw).map_err(|e| ConfigError::Toml {
                     path: cand.clone(),
                     message: e.to_string(),
-                })?;
-            let report = validate_pack(&pack, &LeakScanContext::default());
-            if let Some(bad) = report.issues.iter().find(|i| {
-                i.severity == ValidationSeverity::Error
-                    && i.message.contains("disallowed control/bidi")
+                })
             }) {
+                Ok(p) => p,
+                Err(e) if lenient => {
+                    config_warning = Some(format!("remote pack '{pref}' error (skipped): {e}"));
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let report = validate_pack(&pack, &LeakScanContext::default());
+            if let Some(bad) =
+                (report.issues.iter()).find(|i| i.message.contains("disallowed control/bidi"))
+            {
+                if lenient {
+                    config_warning = Some(format!("remote unsafe pack '{pref}' (skipped)"));
+                    continue;
+                }
                 return Err(ConfigError::UnsafePack {
                     path: cand,
                     message: format!("{}: {}", bad.path, bad.message),
@@ -217,23 +220,19 @@ fn load_environment_inner(cwd: &Path, lenient: bool) -> Result<LoadedEnv, Config
         paths,
         user,
         catalog,
+        repo_root,
         repo_ctx,
         config_warning,
         untrusted_repo_notice,
     })
 }
 
+/// Expand a leading `~/`; other relative paths are resolved against `relative_base`.
 pub fn expand_tilde(raw: &str, relative_base: &Path) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
-        && let Some(home) = home_dir()
-    {
-        return home.join(rest);
-    }
-    let p = PathBuf::from(raw);
-    if p.is_absolute() {
-        p
-    } else {
-        relative_base.join(p)
+    let rest = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"));
+    match (rest, home_dir()) {
+        (Some(rest), Some(home)) => home.join(rest),
+        _ => relative_base.join(raw),
     }
 }
 
@@ -259,13 +258,14 @@ pub fn find_repo_root(cwd: &Path) -> Option<PathBuf> {
 }
 
 pub fn collect_repo_context(repo_root: &Path) -> RepoContext {
-    let mut existing_files = BTreeSet::new();
-    if let Ok(entries) = fs::read_dir(repo_root) {
-        for e in entries.flatten().take(256) {
-            if let Some(name) = e.file_name().to_str() {
-                existing_files.insert(name.to_owned());
-            }
-        }
+    let names = list_dir(repo_root).map(|(name, _)| name);
+    RepoContext {
+        existing_files: names.take(256).collect(),
     }
-    RepoContext { existing_files }
+}
+
+/// UTF-8 named entries of `dir` (empty when it cannot be read).
+pub fn list_dir(dir: &Path) -> impl Iterator<Item = (String, PathBuf)> + use<> {
+    let entries = fs::read_dir(dir).into_iter().flatten().flatten();
+    entries.filter_map(|e| Some((e.file_name().into_string().ok()?, e.path())))
 }

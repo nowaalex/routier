@@ -2,9 +2,11 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::error::Error;
 use std::fmt::Write;
 use std::fs;
+use std::io::{self, Write as _};
 use std::path::Path;
 use std::time::Duration;
 
+use clap::Subcommand;
 use serde::Deserialize;
 
 use routier_core::types::HostId;
@@ -15,6 +17,13 @@ use crate::probe::hw::hostname;
 use crate::probe::path_index::PathIndex;
 use crate::skill::{generate_skill_md, install_skill, print_skill_check};
 
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    Example,
+    Check,
+    Path,
+}
+
 /// Candidate SSH host discovered from `~/.ssh/config` or `tailscale status --json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DiscoveredHost {
@@ -22,7 +31,7 @@ pub struct DiscoveredHost {
     pub source: &'static str,
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 struct TailscaleStatus {
     #[serde(rename = "Peer", default)]
     peer: BTreeMap<String, TailscalePeer>,
@@ -51,7 +60,7 @@ pub fn run_setup(
             if cfg_ok { "ok   " } else { "miss " },
             paths.config_file.display()
         );
-        let env = load_environment(cwd)?;
+        let env = load_environment(cwd, false)?;
         let md = generate_skill_md(&env.catalog, &env.user, &local_host);
         let skills_ok = print_skill_check(&md, "auto", None)?;
         return Ok(i32::from(!(cfg_ok && skills_ok)));
@@ -63,13 +72,7 @@ pub fn run_setup(
         Vec::new()
     };
     if !paths.config_file.exists() || force {
-        if let Some(p) = paths.config_file.parent() {
-            fs::create_dir_all(p)?;
-        }
-        fs::write(
-            &paths.config_file,
-            render_starter_config(&local_host, &candidates),
-        )?;
+        write_starter_config(&paths, &local_host, &candidates)?;
         println!("config   -> created {}", paths.config_file.display());
     } else {
         println!(
@@ -85,7 +88,7 @@ pub fn run_setup(
         );
     }
 
-    let env = load_environment(cwd)?;
+    let env = load_environment(cwd, false)?;
     let md = generate_skill_md(&env.catalog, &env.user, &local_host);
     for p in install_skill(&md, "auto", None)? {
         println!("skill    -> installed {}", p.display());
@@ -110,13 +113,9 @@ pub fn discover_candidate_hosts(local_host: &str) -> Vec<DiscoveredHost> {
         push(parse_ssh_config_hosts(&raw), "ssh_config");
     }
     let idx = PathIndex::build(None, &[], false);
-    if let Some(ts) = idx.find_any(&["tailscale".to_owned()])
-        && let Some(res) = run_supervised(
-            &ts.path,
-            &["status", "--json"],
-            Duration::from_millis(1500),
-            false,
-        )
+    if let Some(ts) = idx.find_any(&["tailscale"])
+        && let Some(res) =
+            run_supervised(&ts.path, &["status", "--json"], Duration::from_millis(1500))
         && res.success
     {
         push(parse_tailscale_status_hosts(&res.stdout), "tailscale");
@@ -126,25 +125,17 @@ pub fn discover_candidate_hosts(local_host: &str) -> Vec<DiscoveredHost> {
 
 /// Extract concrete `Host` aliases from OpenSSH `~/.ssh/config`, deduplicating FQDN aliases.
 pub fn parse_ssh_config_hosts(raw: &str) -> Vec<String> {
-    let (mut hosts, mut seen_short) = (Vec::new(), BTreeSet::new());
+    let mut seen = BTreeSet::new();
+    let mut hosts = Vec::new();
     for line in raw.lines() {
-        let trimmed = line.split('#').next().unwrap_or("").trim();
-        let Some(rest) = trimmed
-            .strip_prefix("Host ")
-            .or_else(|| trimmed.strip_prefix("host "))
-            .or_else(|| trimmed.strip_prefix("Host\t"))
-        else {
-            continue;
-        };
-        for tok in rest.split_whitespace() {
-            let short = tok.split('.').next().unwrap_or(tok);
-            if !tok.contains(['*', '?'])
-                && !tok.starts_with('!')
-                && HostId::parse(tok).is_ok()
-                && seen_short.insert(short.to_owned())
-            {
-                hosts.push(tok.to_owned());
-            }
+        let mut words = line.split('#').next().unwrap_or("").split_whitespace();
+        if words.next().is_some_and(|w| w.eq_ignore_ascii_case("host")) {
+            // `HostId` also rejects wildcard and negated patterns.
+            let ids = words.filter(|w| HostId::parse(*w).is_ok());
+            hosts.extend(
+                ids.filter(|w| seen.insert(short_name(w)))
+                    .map(str::to_owned),
+            );
         }
     }
     hosts
@@ -152,22 +143,27 @@ pub fn parse_ssh_config_hosts(raw: &str) -> Vec<String> {
 
 /// Extract peer hostnames from `tailscale status --json` (strictly typed).
 pub fn parse_tailscale_status_hosts(raw: &str) -> Vec<String> {
-    let Ok(status) = serde_json::from_str::<TailscaleStatus>(raw) else {
-        return Vec::new();
-    };
-    let mut set = BTreeSet::new();
-    for peer in status.peer.values() {
-        if let Some(hn) = peer.host_name.as_deref() {
-            let short = hn.split('.').next().unwrap_or(hn);
-            if HostId::parse(short).is_ok() {
-                set.insert(short.to_owned());
-            }
-        }
-    }
-    set.into_iter().collect()
+    let status: TailscaleStatus = serde_json::from_str(raw).unwrap_or_default();
+    let names = status.peer.values().filter_map(|p| p.host_name.as_deref());
+    let short: BTreeSet<&str> = names.map(short_name).collect();
+    let valid = short.into_iter().filter(|n| HostId::parse(*n).is_ok());
+    valid.map(str::to_owned).collect()
 }
 
-pub fn render_starter_config(local_host: &str, peers: &[DiscoveredHost]) -> String {
+fn short_name(host: &str) -> &str {
+    host.split('.').next().unwrap_or(host)
+}
+
+pub fn write_starter_config(
+    paths: &AppPaths,
+    local_host: &str,
+    peers: &[DiscoveredHost],
+) -> std::io::Result<()> {
+    fs::create_dir_all(&paths.config_dir)?;
+    fs::write(&paths.config_file, render_starter_config(local_host, peers))
+}
+
+fn render_starter_config(local_host: &str, peers: &[DiscoveredHost]) -> String {
     let mut out = format!(
         "#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/config.schema.json\n\
          schema = 1\n\
@@ -191,27 +187,27 @@ pub fn render_starter_config(local_host: &str, peers: &[DiscoveredHost]) -> Stri
 }
 
 /// Check config validity (including catalog warnings like group cycles) or print example/path.
-pub fn run_config(cwd: &Path, mode: &str) -> Result<i32, Box<dyn Error>> {
-    let paths = AppPaths::discover()?;
-    match mode {
-        "example" => print!("{CONFIG_EXAMPLE}"),
-        "path" => println!("{}", paths.config_file.display()),
-        _ => {
-            let env = load_environment(cwd)?;
+pub fn run_config(cwd: &Path, action: &ConfigCmd) -> Result<i32, Box<dyn Error>> {
+    let file = AppPaths::discover()?.config_file;
+    match action {
+        ConfigCmd::Example => {
+            let _ = io::stdout().write_all(CONFIG_EXAMPLE.as_bytes());
+        }
+        ConfigCmd::Path => {
+            let _ = writeln!(io::stdout(), "{}", file.display());
+        }
+        ConfigCmd::Check => {
+            let env = load_environment(cwd, false)?;
             for w in &env.catalog.warnings {
                 eprintln!("warning: {w}");
             }
             let ok = env.catalog.warnings.is_empty();
-            if paths.config_file.is_file() {
-                println!(
-                    "{} {} ({} packs, {} hosts)",
-                    if ok { "ok  " } else { "warn" },
-                    paths.config_file.display(),
-                    env.catalog.packs.len(),
-                    env.user.hosts.len()
-                );
+            if file.is_file() {
+                let status = if ok { "ok  " } else { "warn" };
+                let (packs, hosts) = (env.catalog.packs.len(), env.user.hosts.len());
+                println!("{status} {} ({packs} packs, {hosts} hosts)", file.display());
             } else {
-                println!("none {} (built-in defaults)", paths.config_file.display());
+                println!("none {} (built-in defaults)", file.display());
             }
             return Ok(i32::from(!ok));
         }

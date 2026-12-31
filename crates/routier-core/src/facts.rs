@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use schemars::JsonSchema;
 
 use crate::model::WhenPredicate;
+use crate::types::EntityId;
 
 /// Complete observed facts collected from a host (local or remote via `_rpc`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -38,6 +39,17 @@ pub struct HostFacts {
     /// Hashes/presence of checked env vars (stored as hashes/flags, never secret leaks unless non-secret).
     #[serde(default)]
     pub env_vars: BTreeMap<String, String>,
+}
+
+impl HostFacts {
+    /// Observation of `id` when the tool is installed and usable on this host.
+    pub fn tool(&self, id: &str) -> Option<&ToolObservation> {
+        self.tools.get(id).filter(|o| o.is_available())
+    }
+
+    pub fn has(&self, id: &str) -> bool {
+        self.tool(id).is_some()
+    }
 }
 
 /// Static/semi-static hardware profile of a host.
@@ -193,7 +205,7 @@ impl PowerState {
 }
 
 /// Observation of a single tool on a host.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 pub struct ToolObservation {
     pub status: ToolStatus,
@@ -262,45 +274,11 @@ pub struct RepoContext {
 
 /// Evaluate a `WhenPredicate` against observed host facts and repo files.
 pub fn matches_when(pred: &WhenPredicate, facts: &HostFacts, repo: &RepoContext) -> bool {
-    if let Some(oses) = &pred.os
-        && !oses.iter().any(|o| o.matches_str(&facts.os))
-    {
-        return false;
-    }
-    if let Some(arches) = &pred.arch
-        && !arches.iter().any(|a| a.matches_str(&facts.arch))
-    {
-        return false;
-    }
-    if let Some(want_wsl) = pred.wsl
-        && facts.wsl != want_wsl
-    {
-        return false;
-    }
-    if let Some(required) = &pred.has
-        && !required.iter().all(|t| {
-            facts
-                .tools
-                .get(t.as_str())
-                .is_some_and(ToolObservation::is_available)
-        })
-    {
-        return false;
-    }
-    if let Some(any_of) = &pred.has_any
-        && !any_of.iter().any(|t| {
-            facts
-                .tools
-                .get(t.as_str())
-                .is_some_and(ToolObservation::is_available)
-        })
-    {
-        return false;
-    }
-    if let Some(repo_files) = &pred.repo
-        && !repo_files.iter().any(|f| repo.existing_files.contains(f))
-    {
-        return false;
-    }
-    true
+    let any = |ids: &Vec<EntityId>| ids.iter().any(|t| facts.has(t));
+    (pred.os.as_ref()).is_none_or(|v| v.iter().any(|o| o.to_string() == facts.os))
+        && (pred.arch.as_ref()).is_none_or(|v| v.iter().any(|a| a.to_string() == facts.arch))
+        && pred.wsl.is_none_or(|want| want == facts.wsl)
+        && pred.has.iter().flatten().all(|t| facts.has(t))
+        && pred.has_any.as_ref().is_none_or(any)
+        && (pred.repo.as_ref()).is_none_or(|v| v.iter().any(|f| repo.existing_files.contains(f)))
 }
