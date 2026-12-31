@@ -183,12 +183,12 @@ fn check_text(
     }
 }
 
-/// Detect ASCII control chars (except `\n`, `\t`), Unicode bidi overrides, and
-/// zero-width characters commonly used in prompt/code-review obfuscation.
+/// Detect ASCII control chars (including `\n`/`\r` which can forge output lines),
+/// Unicode bidi overrides, and zero-width characters used in prompt obfuscation.
 pub fn find_dangerous_char(s: &str) -> Option<char> {
     s.chars().find(|&c| {
         let cp = c as u32;
-        (cp < 0x20 && c != '\n' && c != '\t')
+        (cp < 0x20 && c != '\t')
             || cp == 0x7F
             || (0x200B..=0x200F).contains(&cp)
             || (0x202A..=0x202E).contains(&cp)

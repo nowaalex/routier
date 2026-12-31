@@ -4,6 +4,12 @@
   "description": "Structured response framed on one ASCII line with `ROUTIER1 `.",
   "type": "object",
   "properties": {
+    "config_warning": {
+      "type": [
+        "string",
+        "null"
+      ]
+    },
     "error": {
       "type": [
         "string",
@@ -77,10 +83,10 @@
       "description": "GPU memory architecture distinction (critical for Apple Silicon unified vs discrete).",
       "type": "string",
       "enum": [
-        "unknown",
         "dedicated",
         "shared",
-        "unified"
+        "unified",
+        "unknown"
       ]
     },
     "HardwareFacts": {
@@ -337,18 +343,18 @@
         "present",
         "unverified",
         "absent",
-        "unknown",
-        "failed"
+        "failed",
+        "unknown"
       ]
     },
     "VersionSource": {
       "description": "How the version string was obtained.",
       "type": "string",
       "enum": [
-        "none",
         "metadata",
         "subprocess",
-        "cache"
+        "cache",
+        "none"
       ]
     }
   }

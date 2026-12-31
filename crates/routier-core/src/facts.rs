@@ -69,11 +69,88 @@ pub struct GpuInfo {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum GpuMemoryKind {
-    #[default]
-    Unknown,
     Dedicated,
     Shared,
     Unified,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// Whether a GPU name matches a known integrated / virtual / software GPU.
+pub fn looks_integrated_gpu(name: &str) -> bool {
+    const IGPU: &[&str] = &[
+        "iris",
+        "uhd",
+        "hd graphics",
+        "alder lake",
+        "tiger lake",
+        "raptor lake",
+        "meteor lake",
+        "lunar lake",
+        "arrow lake",
+        "comet lake",
+        "ice lake",
+        "granite ridge",
+        "raphael",
+        "phoenix",
+        "hawkpoint",
+        "hawk point",
+        "strix",
+        "rembrandt",
+        "cezanne",
+        "renoir",
+        "picasso",
+        "raven",
+        "610m",
+        "660m",
+        "680m",
+        "740m",
+        "760m",
+        "780m",
+        "880m",
+        "890m",
+        "apple m",
+        "llvmpipe",
+        "virtio",
+        "vmware",
+        "qxl",
+        "microsoft basic",
+    ];
+    let lower = name.to_ascii_lowercase();
+    IGPU.iter().any(|m| lower.contains(m))
+}
+
+impl GpuInfo {
+    /// Whether this adapter looks like a discrete GPU (dedicated VRAM, not integrated/virtual).
+    pub fn is_discrete(&self) -> bool {
+        if matches!(
+            self.memory_kind,
+            GpuMemoryKind::Unified | GpuMemoryKind::Shared
+        ) || looks_integrated_gpu(&self.name)
+        {
+            return false;
+        }
+        if self.memory_kind == GpuMemoryKind::Dedicated {
+            return true;
+        }
+        let lower = self.name.to_ascii_lowercase();
+        [
+            "arc ",
+            "dg1",
+            "dg2",
+            "battlemage",
+            "rtx ",
+            "gtx ",
+            "quadro",
+            "tesla",
+            "radeon rx",
+            "radeon pro",
+            "instinct",
+        ]
+        .iter()
+        .any(|m| lower.contains(m))
+    }
 }
 
 /// Live telemetry snapshot of a host.
@@ -159,8 +236,9 @@ pub enum ToolStatus {
     Unverified,
     #[default]
     Absent,
-    Unknown,
     Failed,
+    #[serde(other)]
+    Unknown,
 }
 
 /// How the version string was obtained.
@@ -168,11 +246,12 @@ pub enum ToolStatus {
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
 #[serde(rename_all = "kebab-case")]
 pub enum VersionSource {
-    #[default]
-    None,
     Metadata,
     Subprocess,
     Cache,
+    #[default]
+    #[serde(other)]
+    None,
 }
 
 /// Lightweight context about the caller's current working directory / repository.

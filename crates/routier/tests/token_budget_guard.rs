@@ -22,38 +22,48 @@ use syn::{Attribute, Expr, ImplItem, Item, Lit, TraitItem, UseTree};
 
 /// Per-file production token ceilings (forces modularization before god-files form).
 const FILE_TOKEN_BUDGETS: &[(&str, usize)] = &[
-    ("crates/routier-core/src/types.rs", 1_800),
+    ("crates/routier-core/src/types.rs", 1_650),
     ("crates/routier-core/src/model.rs", 3_300),
-    ("crates/routier-core/src/builtin_probes.rs", 1_900),
+    ("crates/routier-core/src/builtin_probes.rs", 1_250),
     ("crates/routier-core/src/facts.rs", 1_400),
-    ("crates/routier-core/src/merge.rs", 4_800),
-    ("crates/routier-core/src/validate.rs", 1_200),
-    ("crates/routier-core/src/intent.rs", 1_100),
-    ("crates/routier-core/src/doctor.rs", 2_400),
-    ("crates/routier-core/src/pick.rs", 2_200),
+    ("crates/routier-core/src/merge.rs", 4_400),
+    ("crates/routier-core/src/validate.rs", 1_100),
+    ("crates/routier-core/src/intent.rs", 1_350),
+    ("crates/routier-core/src/doctor.rs", 2_100),
+    ("crates/routier-core/src/pick.rs", 2_350),
     ("crates/routier-core/src/wire.rs", 900),
-    ("crates/routier/src/cli.rs", 6_400),
+    ("crates/routier/src/cli.rs", 6_800),
     ("crates/routier/src/config.rs", 1_900),
     ("crates/routier/src/cache.rs", 1_100),
-    ("crates/routier/src/ssh.rs", 2_900),
-    ("crates/routier/src/render.rs", 4_700),
-    ("crates/routier/src/guide.rs", 2_000),
-    ("crates/routier/src/skill.rs", 1_700),
-    ("crates/routier/src/setup.rs", 1_500),
-    ("crates/routier/src/bootstrap.rs", 1_500),
-    ("crates/routier/src/probe/mod.rs", 3_400),
-    ("crates/routier/src/probe/hw.rs", 2_100),
-    ("crates/routier/src/probe/path_index.rs", 2_800),
-    ("crates/routier/src/probe/metadata.rs", 2_000),
-    ("crates/routier/src/probe/custom.rs", 1_700),
-    ("crates/routier/src/probe/exec.rs", 900),
+    ("crates/routier/src/ssh.rs", 3_200),
+    ("crates/routier/src/render.rs", 4_500),
+    ("crates/routier/src/guide.rs", 1_800),
+    ("crates/routier/src/skill.rs", 1_350),
+    ("crates/routier/src/setup.rs", 1_450),
+    ("crates/routier/src/bootstrap.rs", 1_950),
+    ("crates/routier/src/probe/mod.rs", 3_600),
+    ("crates/routier/src/probe/hw.rs", 1_950),
+    ("crates/routier/src/probe/path_index.rs", 2_600),
+    ("crates/routier/src/probe/metadata.rs", 1_900),
+    ("crates/routier/src/probe/custom.rs", 1_550),
+    ("crates/routier/src/probe/exec.rs", 800),
 ];
 
 /// Workspace-wide production token ceiling across all reachable `crates/*/src/*.rs`.
-const TOTAL_PROD_TOKEN_BUDGET: usize = 54_000;
+const TOTAL_PROD_TOKEN_BUDGET: usize = 53_500;
 
 /// Forbidden `std::*` I/O modules inside pure `routier-core`.
 const FORBIDDEN_CORE_STD_MODS: &[&str] = &["fs", "process", "env", "net"];
+
+/// Forbidden dynamic serde/JSON/TOML values across ALL production `crates/*/src/`.
+const FORBIDDEN_DYNAMIC_TYPES: &[(&str, &str)] = &[
+    ("serde_json", "Value"),
+    ("serde_json", "Map"),
+    ("serde_json", "json"),
+    ("toml", "Value"),
+    ("toml", "Table"),
+    ("serde_value", "Value"),
+];
 
 fn check_test_meta(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<bool> {
     if meta.path.is_ident("test") {
@@ -284,11 +294,20 @@ impl AstAuditor {
             UseTree::Path(p) => {
                 let mut next = prefix.to_vec();
                 next.push(p.ident.to_string());
-                if next.len() == 2
+                if self.check_purity
+                    && next.len() == 2
                     && next[0] == "std"
                     && FORBIDDEN_CORE_STD_MODS.contains(&next[1].as_str())
                 {
                     self.forbidden_std_uses.push(format!("std::{}", next[1]));
+                }
+                if next.len() == 2
+                    && FORBIDDEN_DYNAMIC_TYPES
+                        .iter()
+                        .any(|&(m, t)| next[0] == m && next[1] == t)
+                {
+                    self.forbidden_std_uses
+                        .push(format!("{}::{}", next[0], next[1]));
                 }
                 self.check_use_tree(&p.tree, &next);
             }
@@ -298,19 +317,39 @@ impl AstAuditor {
                 }
             }
             UseTree::Name(n) => {
-                if prefix.len() == 1
+                let name = n.ident.to_string();
+                if self.check_purity
+                    && prefix.len() == 1
                     && prefix[0] == "std"
-                    && FORBIDDEN_CORE_STD_MODS.contains(&n.ident.to_string().as_str())
+                    && FORBIDDEN_CORE_STD_MODS.contains(&name.as_str())
                 {
-                    self.forbidden_std_uses.push(format!("std::{}", n.ident));
+                    self.forbidden_std_uses.push(format!("std::{name}"));
+                }
+                if prefix.len() == 1
+                    && FORBIDDEN_DYNAMIC_TYPES
+                        .iter()
+                        .any(|&(m, t)| prefix[0] == m && name == t)
+                {
+                    self.forbidden_std_uses
+                        .push(format!("{}::{name}", prefix[0]));
                 }
             }
             UseTree::Rename(r) => {
-                if prefix.len() == 1
+                let name = r.ident.to_string();
+                if self.check_purity
+                    && prefix.len() == 1
                     && prefix[0] == "std"
-                    && FORBIDDEN_CORE_STD_MODS.contains(&r.ident.to_string().as_str())
+                    && FORBIDDEN_CORE_STD_MODS.contains(&name.as_str())
                 {
-                    self.forbidden_std_uses.push(format!("std::{}", r.ident));
+                    self.forbidden_std_uses.push(format!("std::{name}"));
+                }
+                if prefix.len() == 1
+                    && FORBIDDEN_DYNAMIC_TYPES
+                        .iter()
+                        .any(|&(m, t)| prefix[0] == m && name == t)
+                {
+                    self.forbidden_std_uses
+                        .push(format!("{}::{name}", prefix[0]));
                 }
             }
             UseTree::Glob(_) => {}
@@ -358,9 +397,7 @@ impl<'ast> Visit<'ast> for AstAuditor {
             return;
         }
 
-        if self.check_purity
-            && let Item::Use(u) = item
-        {
+        if let Item::Use(u) = item {
             self.check_use_tree(&u.tree, &[]);
         }
 
@@ -418,13 +455,18 @@ impl<'ast> Visit<'ast> for AstAuditor {
     }
 
     fn visit_path(&mut self, path: &'ast syn::Path) {
-        if self.check_purity
-            && path.segments.len() >= 2
-            && path.segments[0].ident == "std"
-            && FORBIDDEN_CORE_STD_MODS.contains(&path.segments[1].ident.to_string().as_str())
-        {
-            self.forbidden_std_uses
-                .push(format!("std::{}", path.segments[1].ident));
+        if path.segments.len() >= 2 {
+            let s0 = path.segments[0].ident.to_string();
+            let s1 = path.segments[1].ident.to_string();
+            if self.check_purity && s0 == "std" && FORBIDDEN_CORE_STD_MODS.contains(&s1.as_str()) {
+                self.forbidden_std_uses.push(format!("std::{s1}"));
+            }
+            if FORBIDDEN_DYNAMIC_TYPES
+                .iter()
+                .any(|&(m, t)| s0 == m && s1 == t)
+            {
+                self.forbidden_std_uses.push(format!("{s0}::{s1}"));
+            }
         }
         visit::visit_path(self, path);
     }
@@ -599,7 +641,7 @@ fn prod_token_budgets_and_core_purity() {
 
         for forbidden in &audit.forbidden_std_uses {
             errors.push(format!(
-                "purity violation in {rel}: routier-core must not use `{forbidden}`"
+                "purity/strictness violation in {rel}: must not use `{forbidden}`"
             ));
         }
 
@@ -652,4 +694,17 @@ fn purity_guard_catches_std_fs_in_core() {
     let a = audit_source(Path::new("dummy.rs"), impure, true);
     assert!(a.forbidden_std_uses.iter().any(|s| s == "std::fs"));
     assert!(a.forbidden_std_uses.iter().any(|s| s == "std::env"));
+}
+
+#[test]
+fn purity_guard_catches_dynamic_serde_values() {
+    let dyn_code = "use serde_json::Value;\npub fn bad() { let _ = serde_json::json!({}); let _: toml::Table = Default::default(); }\n";
+    let a = audit_source(Path::new("dummy.rs"), dyn_code, false);
+    assert!(
+        a.forbidden_std_uses
+            .iter()
+            .any(|s| s == "serde_json::Value")
+    );
+    assert!(a.forbidden_std_uses.iter().any(|s| s == "serde_json::json"));
+    assert!(a.forbidden_std_uses.iter().any(|s| s == "toml::Table"));
 }

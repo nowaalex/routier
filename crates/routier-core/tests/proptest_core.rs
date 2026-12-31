@@ -377,6 +377,7 @@ proptest! {
             routier_version: "0.1.0".to_owned(),
             ok: true,
             error: None,
+            config_warning: None,
             facts: Some(facts),
             which: BTreeMap::new(),
         };

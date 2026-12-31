@@ -2,7 +2,7 @@
 # Routier installer for Linux and macOS.
 # Usage:
 #   curl -fsSL https://raw.githubusercontent.com/nowaalex/routier/main/install.sh | sh
-#   ROUTIER_VERSION=v0.1.0 curl -fsSL https://raw.githubusercontent.com/nowaalex/routier/main/install.sh | sh
+#   curl -fsSL https://raw.githubusercontent.com/nowaalex/routier/main/install.sh | ROUTIER_VERSION=v0.3.0 sh
 
 set -eu
 
@@ -90,13 +90,18 @@ main() {
     tar -xzf "${tmpdir}/${asset}" -C "$tmpdir"
     [ -f "${tmpdir}/routier" ] || err "archive did not contain routier binary"
 
-    mv -f "${tmpdir}/routier" "${INSTALL_DIR}/routier"
-    chmod 0755 "${INSTALL_DIR}/routier"
+    stage="${INSTALL_DIR}/.routier.tmp.$$"
+    cp "${tmpdir}/routier" "$stage"
+    chmod 0755 "$stage"
+    mv -f "$stage" "${INSTALL_DIR}/routier"
 
     say "Installed routier to ${INSTALL_DIR}/routier"
     "${INSTALL_DIR}/routier" --version || true
-    say ""
-    say "Next step: run 'routier setup' to install agent skills and create config."
+    if ! "${INSTALL_DIR}/routier" skill check >/dev/null 2>&1; then
+        say "Tip: run 'routier setup' to create config & install/refresh agent skills, or 'routier' to inspect this host."
+    else
+        say "Try: 'routier' (inventory), 'routier for <intent>' (tool picks), 'routier hosts' (fleet)."
+    fi
 
     case ":${PATH}:" in
         *":${INSTALL_DIR}:"*) ;;

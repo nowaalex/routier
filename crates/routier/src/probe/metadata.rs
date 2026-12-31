@@ -3,6 +3,7 @@ use std::fs;
 use std::path::Path;
 
 use crate::config::home_dir;
+use crate::probe::path_index::cargo_home_dir;
 
 /// Zero-spawn package metadata index mapping binary/package names to installed versions.
 ///
@@ -23,10 +24,13 @@ pub struct MetadataVersions {
 impl MetadataVersions {
     pub fn load() -> Self {
         let mut out = Self::default();
+        if let Some(cargo) = cargo_home_dir() {
+            out.load_cargo(&cargo);
+        }
         if let Some(home) = home_dir() {
-            out.load_cargo(&home);
             #[cfg(windows)]
             out.load_scoop(&home);
+            let _ = home;
         }
         #[cfg(target_os = "linux")]
         {
@@ -53,8 +57,8 @@ impl MetadataVersions {
         self.packages.get(bin_name).cloned()
     }
 
-    fn load_cargo(&mut self, home: &Path) {
-        let path = home.join(".cargo").join(".crates2.json");
+    fn load_cargo(&mut self, cargo_home: &Path) {
+        let path = cargo_home.join(".crates2.json");
         let Ok(raw) = fs::read_to_string(path) else {
             return;
         };
@@ -133,25 +137,38 @@ impl MetadataVersions {
     }
 }
 
+#[derive(serde::Deserialize)]
+struct CargoCrates2 {
+    #[serde(default)]
+    installs: HashMap<String, CargoCrateMeta>,
+}
+
+#[derive(serde::Deserialize)]
+struct CargoCrateMeta {
+    #[serde(default)]
+    bins: Vec<String>,
+}
+
+#[derive(serde::Deserialize)]
+struct ScoopManifest {
+    #[serde(default)]
+    version: Option<String>,
+}
+
 /// Parse `~/.cargo/.crates2.json` into `(bin_name -> version)` pairs.
 pub fn parse_cargo_crates2(raw: &str) -> HashMap<String, String> {
     let mut out = HashMap::new();
-    let Ok(json) = serde_json::from_str::<serde_json::Value>(raw) else {
+    let Ok(parsed) = serde_json::from_str::<CargoCrates2>(raw) else {
         return out;
     };
-    let Some(installs) = json.get("installs").and_then(|v| v.as_object()) else {
-        return out;
-    };
-    for (pkg_key, meta) in installs {
-        let mut parts = pkg_key.split_whitespace();
-        let _name = parts.next();
-        let Some(ver) = parts.next() else { continue };
-        if let Some(bins) = meta.get("bins").and_then(|v| v.as_array()) {
-            for b in bins.iter().filter_map(|v| v.as_str()) {
-                let clean = b.strip_suffix(".exe").unwrap_or(b);
-                if !clean.is_empty() {
-                    out.insert(clean.to_owned(), ver.to_owned());
-                }
+    for (pkg_key, meta) in parsed.installs {
+        let Some(ver) = pkg_key.split_whitespace().nth(1) else {
+            continue;
+        };
+        for b in meta.bins {
+            let clean = b.strip_suffix(".exe").unwrap_or(&b);
+            if !clean.is_empty() {
+                out.insert(clean.to_owned(), ver.to_owned());
             }
         }
     }
@@ -210,9 +227,9 @@ pub fn parse_dpkg_status(raw: &str) -> HashMap<String, String> {
 
 /// Parse a Windows Scoop `manifest.json` file for its `"version"` field.
 pub fn parse_scoop_manifest(raw: &str) -> Option<String> {
-    let json = serde_json::from_str::<serde_json::Value>(raw).ok()?;
-    let ver = json.get("version")?.as_str()?.trim();
-    (!ver.is_empty()).then(|| ver.to_owned())
+    let parsed: ScoopManifest = serde_json::from_str(raw).ok()?;
+    let ver = parsed.version?.trim().to_owned();
+    (!ver.is_empty()).then_some(ver)
 }
 
 /// Strip Homebrew revision suffixes (e.g. `14.1.1_2` -> `14.1.1`).

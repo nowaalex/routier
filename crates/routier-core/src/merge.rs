@@ -9,7 +9,6 @@ use crate::model::{
 };
 use crate::types::{BuiltinProbeId, EntityId};
 
-/// Trust tier of a configuration layer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum LayerTrust {
@@ -20,7 +19,6 @@ pub enum LayerTrust {
     RepoTrusted,
 }
 
-/// One provenance record explaining where a field value originated.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProvenanceRecord {
     pub source: String,
@@ -28,7 +26,6 @@ pub struct ProvenanceRecord {
     pub action: String,
 }
 
-/// Resolved group node in the compiled catalog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedGroup {
     pub id: String,
@@ -38,7 +35,6 @@ pub struct ResolvedGroup {
     pub provenance: Vec<ProvenanceRecord>,
 }
 
-/// Resolved version probe recipe for a tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "kebab-case")]
 pub enum ResolvedToolProbe {
@@ -46,7 +42,6 @@ pub enum ResolvedToolProbe {
     UserCmd { args: Vec<String> },
 }
 
-/// Resolved tool definition in the compiled catalog.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedTool {
     pub id: String,
@@ -61,7 +56,6 @@ pub struct ResolvedTool {
     pub provenance: Vec<ProvenanceRecord>,
 }
 
-/// Resolved pick inside an intent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedPick {
     pub tool_id: String,
@@ -72,7 +66,6 @@ pub struct ResolvedPick {
     pub third_party: bool,
 }
 
-/// Resolved note/caveat inside an intent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedNote {
     pub id: String,
@@ -81,7 +74,6 @@ pub struct ResolvedNote {
     pub third_party: bool,
 }
 
-/// Resolved workflow intent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedIntent {
     pub id: String,
@@ -92,7 +84,6 @@ pub struct ResolvedIntent {
     pub provenance: Vec<ProvenanceRecord>,
 }
 
-/// Resolved view ("skin") configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedView {
     pub id: String,
@@ -103,7 +94,6 @@ pub struct ResolvedView {
     pub order: Vec<String>,
 }
 
-/// Metadata about a loaded layer.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LoadedPackInfo {
     pub id: String,
@@ -112,7 +102,6 @@ pub struct LoadedPackInfo {
     pub trust: LayerTrust,
 }
 
-/// Fully compiled catalog ready for probing, intent resolution, and rendering.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CompiledCatalog {
     pub packs: Vec<LoadedPackInfo>,
@@ -126,7 +115,6 @@ pub struct CompiledCatalog {
 }
 
 impl CompiledCatalog {
-    /// Resolve an alias or tool ID to the canonical tool ID if known.
     pub fn resolve_tool_id<'a>(&'a self, raw: &'a str) -> &'a str {
         if self.tools.contains_key(raw) {
             return raw;
@@ -134,54 +122,46 @@ impl CompiledCatalog {
         if let Some(canon) = self.aliases.get(raw) {
             return canon.as_str();
         }
-        for (id, tool) in &self.tools {
-            if tool.bins.iter().any(|b| b == raw) {
-                return id.as_str();
-            }
-        }
-        raw
+        self.tools
+            .iter()
+            .find(|(_, t)| t.bins.iter().any(|b| b == raw))
+            .map_or(raw, |(id, _)| id.as_str())
     }
 
-    /// Return the effective view by name (falling back to default `agent`).
     pub fn view(&self, name: Option<&str>) -> ResolvedView {
-        let key = name.unwrap_or(&self.default_view);
-        if let Some(v) = self.views.get(key) {
-            return v.clone();
-        }
-        if let Some(v) = self.views.get("agent") {
-            return v.clone();
-        }
-        ResolvedView {
-            id: "agent".to_owned(),
-            renderer: RendererKind::Agent,
-            budget_bytes: 2048,
-            max_tools_per_group: 24,
-            roots: Vec::new(),
-            order: Vec::new(),
-        }
+        self.views
+            .get(name.unwrap_or(&self.default_view))
+            .or_else(|| self.views.get("agent"))
+            .cloned()
+            .unwrap_or_else(|| default_view("agent"))
     }
 
-    /// Return top-level root group ID for any group (following `parent` pointers).
     pub fn root_group_of<'a>(&'a self, group_id: &'a str) -> &'a str {
-        let mut cur = group_id;
-        let mut seen = HashSet::new();
+        let (mut cur, mut seen) = (group_id, HashSet::new());
         while let Some(g) = self.groups.get(cur) {
             if !seen.insert(cur) {
                 break;
             }
-            if let Some(parent) = &g.parent
-                && self.groups.contains_key(parent)
-            {
-                cur = parent.as_str();
-            } else {
-                break;
+            match g.parent.as_deref() {
+                Some(p) if self.groups.contains_key(p) => cur = p,
+                _ => break,
             }
         }
         cur
     }
 }
 
-/// Input pack bundled with its trust tier and source label.
+fn default_view(id: &str) -> ResolvedView {
+    ResolvedView {
+        id: id.to_owned(),
+        renderer: RendererKind::Agent,
+        budget_bytes: 2048,
+        max_tools_per_group: 24,
+        roots: Vec::new(),
+        order: Vec::new(),
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PackLayer<'a> {
     pub source: String,
@@ -189,8 +169,7 @@ pub struct PackLayer<'a> {
     pub pack: &'a PackFile,
 }
 
-/// Merge built-in packs, community packs, user config, and optional repo config
-/// into a deterministic `CompiledCatalog` with provenance and security guards.
+/// Merge built-in packs, community packs, user config, and optional repo config.
 pub fn compile_catalog(
     pack_layers: &[PackLayer<'_>],
     user: &UserConfig,
@@ -200,7 +179,6 @@ pub fn compile_catalog(
         default_view: "agent".to_owned(),
         ..CompiledCatalog::default()
     };
-
     cat.groups.insert(
         "other".to_owned(),
         ResolvedGroup {
@@ -208,75 +186,111 @@ pub fn compile_catalog(
             parent: None,
             title: "Other".to_owned(),
             rank: 999,
-            provenance: vec![ProvenanceRecord {
-                source: "builtin".to_owned(),
-                trust: LayerTrust::BuiltIn,
-                action: "default fallback group".to_owned(),
-            }],
+            provenance: vec![prov(
+                "builtin",
+                LayerTrust::BuiltIn,
+                "default fallback group",
+            )],
         },
     );
 
-    let mut loaded_pack_ids: HashSet<String> = HashSet::new();
-
+    let mut loaded_ids = HashSet::new();
     for layer in pack_layers {
-        for req in &layer.pack.pack.requires {
-            if !loaded_pack_ids.contains(req.as_str()) {
+        let m = &layer.pack.pack;
+        for req in &m.requires {
+            if !loaded_ids.contains(req.as_str()) {
                 cat.warnings.push(format!(
                     "pack '{}' requires '{}' which was not loaded before it",
-                    layer.pack.pack.id, req
+                    m.id, req
                 ));
             }
         }
-        loaded_pack_ids.insert(layer.pack.pack.id.as_str().to_owned());
+        loaded_ids.insert(m.id.as_str().to_owned());
         cat.packs.push(LoadedPackInfo {
-            id: layer.pack.pack.id.as_str().to_owned(),
-            version: layer.pack.pack.version.clone(),
-            description: layer.pack.pack.description.clone(),
+            id: m.id.as_str().to_owned(),
+            version: m.version.clone(),
+            description: m.description.clone(),
             trust: layer.trust,
         });
-
-        apply_groups(&mut cat, &layer.pack.groups, &layer.source, layer.trust);
-        apply_pack_tools(&mut cat, &layer.pack.tools, &layer.source, layer.trust);
-        apply_intents(&mut cat, &layer.pack.intents, &layer.source, layer.trust);
-        apply_views(&mut cat, &layer.pack.views, &layer.source, layer.trust);
+        apply_groups_intents_views(
+            &mut cat,
+            &layer.pack.groups,
+            &layer.pack.intents,
+            &layer.pack.views,
+            &layer.source,
+            layer.trust,
+        );
+        for (id, s) in &layer.pack.tools {
+            apply_tool_patch(
+                &mut cat,
+                id.as_str(),
+                &ToolPatch::from_pack(s),
+                &layer.source,
+                layer.trust,
+            );
+        }
     }
 
     if let Some(dv) = &user.default_view {
         cat.default_view = dv.as_str().to_owned();
     }
-    apply_groups(
+    apply_groups_intents_views(
         &mut cat,
         &user.groups,
-        "user-config",
-        LayerTrust::UserConfig,
-    );
-    apply_user_tools(&mut cat, &user.tools, "user-config", LayerTrust::UserConfig);
-    apply_intents(
-        &mut cat,
         &user.intents,
+        &user.views,
         "user-config",
         LayerTrust::UserConfig,
     );
-    apply_views(&mut cat, &user.views, "user-config", LayerTrust::UserConfig);
+    for (id, s) in &user.tools {
+        let target = if cat.tools.contains_key(id.as_str()) {
+            id.as_str().to_owned()
+        } else {
+            cat.tools
+                .values()
+                .find(|t| t.aka.iter().any(|a| a.eq_ignore_ascii_case(id.as_str())))
+                .map_or_else(|| id.as_str().to_owned(), |t| t.id.clone())
+        };
+        apply_tool_patch(
+            &mut cat,
+            &target,
+            &ToolPatch::from_user(s),
+            "user-config",
+            LayerTrust::UserConfig,
+        );
+    }
 
-    if let Some((repo_src, trust, rcfg)) = repo {
-        if let Some(dv) = &rcfg.default_view {
-            cat.default_view = dv.as_str().to_owned();
+    if let Some((src, trust, rcfg)) = repo {
+        if trust == LayerTrust::RepoUntrusted {
+            cat.warnings.push(format!(
+                "{src}: untrusted repo config ignored (review and run `routier trust`)"
+            ));
+        } else {
+            if let Some(dv) = &rcfg.default_view {
+                cat.default_view = dv.as_str().to_owned();
+            }
+            apply_groups_intents_views(
+                &mut cat,
+                &rcfg.groups,
+                &rcfg.intents,
+                &rcfg.views,
+                src,
+                trust,
+            );
+            for (id, s) in &rcfg.tools {
+                apply_tool_patch(&mut cat, id.as_str(), &ToolPatch::from_pack(s), src, trust);
+            }
         }
-        apply_groups(&mut cat, &rcfg.groups, repo_src, trust);
-        apply_pack_tools(&mut cat, &rcfg.tools, repo_src, trust);
-        apply_intents(&mut cat, &rcfg.intents, repo_src, trust);
-        apply_views(&mut cat, &rcfg.views, repo_src, trust);
     }
 
     let group_ids: HashSet<String> = cat.groups.keys().cloned().collect();
     for g in cat.groups.values_mut() {
-        if let Some(parent) = &g.parent
-            && !group_ids.contains(parent)
+        if let Some(p) = &g.parent
+            && !group_ids.contains(p)
         {
             cat.warnings.push(format!(
-                "group '{}' references unknown parent '{}'; promoted to root",
-                g.id, parent
+                "group '{}' references unknown parent '{p}'; promoted to root",
+                g.id
             ));
             g.parent = None;
         }
@@ -290,22 +304,39 @@ pub fn compile_catalog(
             t.group = "other".to_owned();
         }
     }
-
-    cat.aliases.clear();
     for (id, tool) in &cat.tools {
         for alias in &tool.aka {
-            if let Some(existing) = cat.aliases.get(alias)
-                && existing != id
+            if let Some(prev) = cat.aliases.insert(alias.clone(), id.clone())
+                && prev != *id
             {
                 cat.warnings.push(format!(
-                    "alias '{alias}' reassigned from '{existing}' to '{id}'"
+                    "alias '{alias}' reassigned from '{prev}' to '{id}'"
                 ));
             }
-            cat.aliases.insert(alias.clone(), id.clone());
         }
     }
-
     cat
+}
+
+fn apply_groups_intents_views(
+    cat: &mut CompiledCatalog,
+    groups: &IndexMap<EntityId, GroupSpec>,
+    intents: &IndexMap<EntityId, IntentSpec>,
+    views: &IndexMap<EntityId, ViewSpec>,
+    source: &str,
+    trust: LayerTrust,
+) {
+    apply_groups(cat, groups, source, trust);
+    apply_intents(cat, intents, source, trust);
+    apply_views(cat, views);
+}
+
+fn prov(source: &str, trust: LayerTrust, action: impl Into<String>) -> ProvenanceRecord {
+    ProvenanceRecord {
+        source: source.to_owned(),
+        trust,
+        action: action.into(),
+    }
 }
 
 fn apply_groups(
@@ -322,22 +353,15 @@ fn apply_groups(
             }
             continue;
         }
-        if trust == LayerTrust::RepoUntrusted {
-            cat.warnings.push(format!(
-                "{source}: untrusted repo config cannot define or rename group '{key}' (run `routier trust`)"
-            ));
-            continue;
-        }
-        if let Some(proposed_parent) = &spec.parent
-            && would_create_cycle(&cat.groups, key, proposed_parent.as_str())
+        if let Some(p) = &spec.parent
+            && would_create_cycle(&cat.groups, key, p.as_str())
         {
             cat.warnings.push(format!(
-                "{source}: rejected cyclic group parent '{key}' -> '{proposed_parent}'"
+                "{source}: rejected cyclic group parent '{key}' -> '{p}'"
             ));
             continue;
         }
-
-        let entry = cat
+        let g = cat
             .groups
             .entry(key.to_owned())
             .or_insert_with(|| ResolvedGroup {
@@ -347,44 +371,29 @@ fn apply_groups(
                 rank: 100,
                 provenance: Vec::new(),
             });
-
         if let Some(p) = &spec.parent {
-            entry.parent = Some(p.as_str().to_owned());
-            entry.provenance.push(ProvenanceRecord {
-                source: source.to_owned(),
-                trust,
-                action: format!("parent = {p}"),
-            });
+            g.parent = Some(p.as_str().to_owned());
+            g.provenance
+                .push(prov(source, trust, format!("parent = {p}")));
         }
         if let Some(t) = &spec.title {
-            entry.title = t.clone();
-            entry.provenance.push(ProvenanceRecord {
-                source: source.to_owned(),
-                trust,
-                action: format!("title = {t}"),
-            });
+            g.title = t.clone();
+            g.provenance
+                .push(prov(source, trust, format!("title = {t}")));
         }
         if let Some(r) = spec.rank {
-            entry.rank = r;
-            entry.provenance.push(ProvenanceRecord {
-                source: source.to_owned(),
-                trust,
-                action: format!("rank = {r}"),
-            });
+            g.rank = r;
+            g.provenance
+                .push(prov(source, trust, format!("rank = {r}")));
         }
     }
 }
 
-fn would_create_cycle(
-    groups: &IndexMap<String, ResolvedGroup>,
-    child: &str,
-    proposed_parent: &str,
-) -> bool {
-    if child == proposed_parent {
+fn would_create_cycle(groups: &IndexMap<String, ResolvedGroup>, child: &str, parent: &str) -> bool {
+    if child == parent {
         return true;
     }
-    let mut cur = proposed_parent;
-    let mut seen = HashSet::new();
+    let (mut cur, mut seen) = (parent, HashSet::new());
     while let Some(g) = groups.get(cur) {
         if !seen.insert(cur) {
             return true;
@@ -409,64 +418,43 @@ struct ToolPatch<'a> {
     remove: bool,
 }
 
-fn apply_pack_tools(
-    cat: &mut CompiledCatalog,
-    entries: &IndexMap<EntityId, PackToolSpec>,
-    source: &str,
-    trust: LayerTrust,
-) {
-    for (id, spec) in entries {
-        let patch = ToolPatch {
-            group: spec.group.as_deref(),
-            bin: spec
-                .bin
-                .as_ref()
-                .map(|v| v.iter().map(|b| b.as_str().to_owned()).collect()),
-            aka: spec
-                .aka
-                .as_ref()
-                .map(|v| v.iter().map(|a| a.as_str().to_owned()).collect()),
-            probe: spec.probe.map(|pid| ResolvedToolProbe::Builtin { id: pid }),
-            core: spec.core,
-            os: spec.os.as_ref(),
-            when: spec.when.as_ref(),
-            remove: spec.remove,
-        };
-        apply_tool_patch(cat, id.as_str(), &patch, source, trust);
-    }
+fn strs<T: std::ops::Deref<Target = str>>(opt: Option<&Vec<T>>) -> Option<Vec<String>> {
+    opt.map(|v| v.iter().map(|s| (**s).to_owned()).collect())
 }
 
-fn apply_user_tools(
-    cat: &mut CompiledCatalog,
-    entries: &IndexMap<EntityId, UserToolSpec>,
-    source: &str,
-    trust: LayerTrust,
-) {
-    for (id, spec) in entries {
-        let probe = if let Some(pid) = spec.probe {
-            Some(ResolvedToolProbe::Builtin { id: pid })
-        } else {
-            spec.version_cmd
-                .as_ref()
-                .map(|args| ResolvedToolProbe::UserCmd { args: args.clone() })
-        };
-        let patch = ToolPatch {
-            group: spec.group.as_deref(),
-            bin: spec
-                .bin
-                .as_ref()
-                .map(|v| v.iter().map(|b| b.as_str().to_owned()).collect()),
-            aka: spec
-                .aka
-                .as_ref()
-                .map(|v| v.iter().map(|a| a.as_str().to_owned()).collect()),
+impl<'a> ToolPatch<'a> {
+    fn from_pack(s: &'a PackToolSpec) -> Self {
+        Self {
+            group: s.group.as_deref(),
+            bin: strs(s.bin.as_ref()),
+            aka: strs(s.aka.as_ref()),
+            probe: s.probe.map(|id| ResolvedToolProbe::Builtin { id }),
+            core: s.core,
+            os: s.os.as_ref(),
+            when: s.when.as_ref(),
+            remove: s.remove,
+        }
+    }
+
+    fn from_user(s: &'a UserToolSpec) -> Self {
+        let probe = s
+            .probe
+            .map(|id| ResolvedToolProbe::Builtin { id })
+            .or_else(|| {
+                s.version_cmd
+                    .as_ref()
+                    .map(|args| ResolvedToolProbe::UserCmd { args: args.clone() })
+            });
+        Self {
+            group: s.group.as_deref(),
+            bin: strs(s.bin.as_ref()),
+            aka: strs(s.aka.as_ref()),
             probe,
-            core: spec.core,
-            os: spec.os.as_ref(),
-            when: spec.when.as_ref(),
-            remove: spec.remove,
-        };
-        apply_tool_patch(cat, id.as_str(), &patch, source, trust);
+            core: s.core,
+            os: s.os.as_ref(),
+            when: s.when.as_ref(),
+            remove: s.remove,
+        }
     }
 }
 
@@ -481,120 +469,82 @@ fn apply_tool_patch(
         cat.tools.shift_remove(id);
         return;
     }
-    if trust == LayerTrust::RepoUntrusted {
-        cat.warnings.push(format!(
-            "{source}: untrusted repo config cannot add or edit tool '{id}' (run `routier trust`)"
-        ));
-        return;
-    }
-
-    let existing_builtin = cat.tools.get(id).is_some_and(|t| t.defined_in_builtin);
-
-    let can_edit_detection = match trust {
-        LayerTrust::BuiltIn | LayerTrust::UserConfig => true,
-        LayerTrust::CommunityPack | LayerTrust::RepoTrusted => !existing_builtin,
-        LayerTrust::RepoUntrusted => false,
-    };
+    let can_det = matches!(trust, LayerTrust::BuiltIn | LayerTrust::UserConfig)
+        || !cat.tools.get(id).is_some_and(|t| t.defined_in_builtin);
 
     let Some(tool) = cat.tools.get_mut(id) else {
-        let bins = patch.bin.clone().unwrap_or_else(|| vec![id.to_owned()]);
         let group = patch.group.unwrap_or("other").to_owned();
-        let tool = ResolvedTool {
-            id: id.to_owned(),
-            group: group.clone(),
-            bins,
-            aka: patch.aka.clone().unwrap_or_default(),
-            probe: patch.probe.clone(),
-            core: patch.core.unwrap_or(false),
-            os: if can_edit_detection {
-                patch.os.cloned().unwrap_or_default()
-            } else {
-                OsToolOverrides::default()
+        cat.tools.insert(
+            id.to_owned(),
+            ResolvedTool {
+                id: id.to_owned(),
+                bins: patch.bin.clone().unwrap_or_else(|| vec![id.to_owned()]),
+                aka: patch.aka.clone().unwrap_or_default(),
+                probe: patch.probe.clone(),
+                core: patch.core.unwrap_or(false),
+                os: can_det
+                    .then(|| patch.os.cloned())
+                    .flatten()
+                    .unwrap_or_default(),
+                when: patch.when.cloned(),
+                defined_in_builtin: trust == LayerTrust::BuiltIn,
+                provenance: vec![prov(source, trust, format!("defined in group '{group}'"))],
+                group,
             },
-            when: patch.when.cloned(),
-            defined_in_builtin: trust == LayerTrust::BuiltIn,
-            provenance: vec![ProvenanceRecord {
-                source: source.to_owned(),
-                trust,
-                action: format!("defined in group '{group}'"),
-            }],
-        };
-        cat.tools.insert(id.to_owned(), tool);
+        );
         return;
     };
     if let Some(g) = patch.group {
         tool.group = g.to_owned();
-        tool.provenance.push(ProvenanceRecord {
-            source: source.to_owned(),
-            trust,
-            action: format!("moved to group '{g}'"),
-        });
+        tool.provenance
+            .push(prov(source, trust, format!("moved to group '{g}'")));
     }
     if let Some(aka) = &patch.aka {
         tool.aka = aka.clone();
-        tool.provenance.push(ProvenanceRecord {
-            source: source.to_owned(),
-            trust,
-            action: format!("aka = [{}]", aka.join(", ")),
-        });
+        tool.provenance
+            .push(prov(source, trust, format!("aka = [{}]", aka.join(", "))));
     }
-    if let Some(core) = patch.core {
-        tool.core = core;
-        tool.provenance.push(ProvenanceRecord {
-            source: source.to_owned(),
-            trust,
-            action: format!("core = {core}"),
-        });
+    if let Some(c) = patch.core {
+        tool.core = c;
+        tool.provenance
+            .push(prov(source, trust, format!("core = {c}")));
     }
-    if let Some(when) = patch.when {
-        tool.when = Some(when.clone());
-        tool.provenance.push(ProvenanceRecord {
-            source: source.to_owned(),
-            trust,
-            action: "updated when predicate".to_owned(),
-        });
+    if let Some(w) = patch.when {
+        tool.when = Some(w.clone());
+        tool.provenance
+            .push(prov(source, trust, "updated when predicate"));
     }
 
-    if let Some(bins) = &patch.bin {
-        if can_edit_detection {
-            tool.bins = bins.clone();
-            tool.provenance.push(ProvenanceRecord {
-                source: source.to_owned(),
-                trust,
-                action: format!("bin = [{}]", tool.bins.join(", ")),
-            });
+    let mut warn_det = |f: &str| {
+        cat.warnings.push(format!(
+            "{source}: ignored attempt to override detection '{f}' on built-in tool '{id}'"
+        ));
+    };
+    if let Some(b) = &patch.bin {
+        if can_det {
+            tool.bins = b.clone();
+            tool.provenance
+                .push(prov(source, trust, format!("bin = [{}]", b.join(", "))));
         } else {
-            cat.warnings.push(format!(
-                "{source}: ignored attempt to override detection 'bin' on built-in tool '{id}'"
-            ));
+            warn_det("bin");
         }
     }
     if let Some(os) = patch.os {
-        if can_edit_detection {
+        if can_det {
             tool.os = os.clone();
-            tool.provenance.push(ProvenanceRecord {
-                source: source.to_owned(),
-                trust,
-                action: "updated os overrides".to_owned(),
-            });
+            tool.provenance
+                .push(prov(source, trust, "updated os overrides"));
         } else {
-            cat.warnings.push(format!(
-                "{source}: ignored attempt to override detection 'os' on built-in tool '{id}'"
-            ));
+            warn_det("os");
         }
     }
-    if let Some(probe) = &patch.probe {
-        if can_edit_detection {
-            tool.probe = Some(probe.clone());
-            tool.provenance.push(ProvenanceRecord {
-                source: source.to_owned(),
-                trust,
-                action: format!("probe = {probe:?}"),
-            });
+    if let Some(p) = &patch.probe {
+        if can_det {
+            tool.probe = Some(p.clone());
+            tool.provenance
+                .push(prov(source, trust, format!("probe = {p:?}")));
         } else {
-            cat.warnings.push(format!(
-                "{source}: ignored attempt to override detection 'probe' on built-in tool '{id}'"
-            ));
+            warn_det("probe");
         }
     }
 }
@@ -612,22 +562,6 @@ fn apply_intents(
             cat.intents.shift_remove(key);
             continue;
         }
-        if trust == LayerTrust::RepoUntrusted {
-            if let Some(existing) = cat.intents.get_mut(key) {
-                for (k, p) in &spec.pick {
-                    if p.remove {
-                        existing.picks.shift_remove(k.as_str());
-                    }
-                }
-                for (k, n) in &spec.notes {
-                    if n.remove {
-                        existing.notes.shift_remove(k.as_str());
-                    }
-                }
-            }
-            continue;
-        }
-
         let intent = cat
             .intents
             .entry(key.to_owned())
@@ -639,35 +573,28 @@ fn apply_intents(
                 notes: IndexMap::new(),
                 provenance: Vec::new(),
             });
-
-        if let Some(title) = &spec.title {
-            intent.title = title.clone();
-            intent.provenance.push(ProvenanceRecord {
-                source: source.to_owned(),
-                trust,
-                action: "set title".to_owned(),
-            });
+        if let Some(t) = &spec.title {
+            intent.title = t.clone();
+            intent.provenance.push(prov(source, trust, "set title"));
         }
         if let Some(aka) = &spec.aka {
             intent.aka = aka.iter().map(|a| a.as_str().to_owned()).collect();
         }
-
-        for (tool_id, ps) in &spec.pick {
+        for (tid, ps) in &spec.pick {
             if ps.remove {
-                intent.picks.shift_remove(tool_id.as_str());
+                intent.picks.shift_remove(tid.as_str());
             } else {
-                apply_pick(intent, tool_id.as_str(), ps, source, third_party);
+                apply_pick(intent, tid.as_str(), ps, source, third_party);
             }
         }
-
-        for (note_id, ns) in &spec.notes {
+        for (nid, ns) in &spec.notes {
             if ns.remove {
-                intent.notes.shift_remove(note_id.as_str());
+                intent.notes.shift_remove(nid.as_str());
             } else if let Some(text) = &ns.text {
                 intent.notes.insert(
-                    note_id.as_str().to_owned(),
+                    nid.as_str().to_owned(),
                     ResolvedNote {
-                        id: note_id.as_str().to_owned(),
+                        id: nid.as_str().to_owned(),
                         text: text.clone(),
                         source: source.to_owned(),
                         third_party,
@@ -696,8 +623,8 @@ fn apply_pick(
             source: source.to_owned(),
             third_party,
         });
-    if let Some(reason) = &spec.reason {
-        entry.reason = reason.clone();
+    if let Some(r) = &spec.reason {
+        entry.reason = r.clone();
         entry.source = source.to_owned();
         entry.third_party = third_party;
     }
@@ -706,51 +633,36 @@ fn apply_pick(
         entry.source = source.to_owned();
         entry.third_party = third_party;
     }
-    if let Some(when) = &spec.when {
-        entry.when = Some(when.clone());
+    if let Some(w) = &spec.when {
+        entry.when = Some(w.clone());
     }
 }
 
-fn apply_views(
-    cat: &mut CompiledCatalog,
-    entries: &IndexMap<EntityId, ViewSpec>,
-    _source: &str,
-    trust: LayerTrust,
-) {
-    if trust == LayerTrust::RepoUntrusted {
-        return;
-    }
+fn apply_views(cat: &mut CompiledCatalog, entries: &IndexMap<EntityId, ViewSpec>) {
     for (id, spec) in entries {
         let key = id.as_str();
         if spec.remove {
             cat.views.shift_remove(key);
             continue;
         }
-        let view = cat
+        let v = cat
             .views
             .entry(key.to_owned())
-            .or_insert_with(|| ResolvedView {
-                id: key.to_owned(),
-                renderer: RendererKind::Agent,
-                budget_bytes: 2048,
-                max_tools_per_group: 24,
-                roots: Vec::new(),
-                order: Vec::new(),
-            });
+            .or_insert_with(|| default_view(key));
         if let Some(r) = spec.renderer {
-            view.renderer = r;
+            v.renderer = r;
         }
         if let Some(b) = spec.budget_bytes {
-            view.budget_bytes = b;
+            v.budget_bytes = b;
         }
         if let Some(m) = spec.max_tools_per_group {
-            view.max_tools_per_group = m;
+            v.max_tools_per_group = m;
         }
-        if let Some(roots) = &spec.roots {
-            view.roots = roots.iter().map(|r| r.as_str().to_owned()).collect();
+        if let Some(r) = &spec.roots {
+            v.roots = r.iter().map(|x| x.as_str().to_owned()).collect();
         }
-        if let Some(order) = &spec.order {
-            view.order = order.iter().map(|o| o.as_str().to_owned()).collect();
+        if let Some(o) = &spec.order {
+            v.order = o.iter().map(|x| x.as_str().to_owned()).collect();
         }
     }
 }

@@ -98,6 +98,7 @@ impl ArchKind {
 /// commands and gives editors exact dropdown completion via JSON Schema.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[repr(usize)]
 pub enum BuiltinProbeId {
     #[serde(rename = "builtin:rustc")]
     Rustc,
@@ -155,37 +156,39 @@ pub enum BuiltinProbeId {
     Yq,
 }
 
+const BUILTIN_PROBE_NAMES: &[&str] = &[
+    "builtin:rustc",
+    "builtin:cargo",
+    "builtin:cargo-nextest",
+    "builtin:just",
+    "builtin:node",
+    "builtin:pnpm",
+    "builtin:bun",
+    "builtin:deno",
+    "builtin:clang",
+    "builtin:gcc",
+    "builtin:mold",
+    "builtin:ld-lld",
+    "builtin:python3",
+    "builtin:uv",
+    "builtin:ruff",
+    "builtin:zig",
+    "builtin:go",
+    "builtin:git",
+    "builtin:docker",
+    "builtin:podman",
+    "builtin:wasm-pack",
+    "builtin:rust-analyzer",
+    "builtin:cargo-fuzz",
+    "builtin:rg",
+    "builtin:fd",
+    "builtin:ast-grep",
+    "builtin:yq",
+];
+
 impl BuiltinProbeId {
     pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Rustc => "builtin:rustc",
-            Self::Cargo => "builtin:cargo",
-            Self::CargoNextest => "builtin:cargo-nextest",
-            Self::Just => "builtin:just",
-            Self::Node => "builtin:node",
-            Self::Pnpm => "builtin:pnpm",
-            Self::Bun => "builtin:bun",
-            Self::Deno => "builtin:deno",
-            Self::Clang => "builtin:clang",
-            Self::Gcc => "builtin:gcc",
-            Self::Mold => "builtin:mold",
-            Self::LdLld => "builtin:ld-lld",
-            Self::Python3 => "builtin:python3",
-            Self::Uv => "builtin:uv",
-            Self::Ruff => "builtin:ruff",
-            Self::Zig => "builtin:zig",
-            Self::Go => "builtin:go",
-            Self::Git => "builtin:git",
-            Self::Docker => "builtin:docker",
-            Self::Podman => "builtin:podman",
-            Self::WasmPack => "builtin:wasm-pack",
-            Self::RustAnalyzer => "builtin:rust-analyzer",
-            Self::CargoFuzz => "builtin:cargo-fuzz",
-            Self::Rg => "builtin:rg",
-            Self::Fd => "builtin:fd",
-            Self::AstGrep => "builtin:ast-grep",
-            Self::Yq => "builtin:yq",
-        }
+        BUILTIN_PROBE_NAMES[self as usize]
     }
 }
 

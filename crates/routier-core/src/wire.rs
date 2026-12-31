@@ -21,6 +21,18 @@ pub const MAX_RPC_REQUEST_BYTES: usize = 64 * 1024;
 /// Maximum response size accepted from a remote peer (2 MiB).
 pub const MAX_RPC_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
 
+/// Lightweight custom-tool descriptor sent over RPC so peers check local
+/// user-defined tools without requiring config synchronization.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+pub struct RpcToolSpec {
+    pub id: String,
+    #[serde(default)]
+    pub bins: Vec<String>,
+    #[serde(default)]
+    pub aka: Vec<String>,
+}
+
 /// Request sent over stdin to `ssh -T ... HOST routier _rpc`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -33,6 +45,9 @@ pub struct RpcRequest {
     /// Tool IDs or binary names to check for `op = "has"`.
     #[serde(default)]
     pub tools: Vec<String>,
+    /// Extra local tool specs to probe on the remote peer even without synced config.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_tools: Vec<RpcToolSpec>,
     /// Sysctl keys to read on the remote host (e.g. for `doctor`).
     #[serde(default)]
     pub sysctls: Vec<String>,
@@ -61,6 +76,8 @@ pub struct RpcResponse {
     pub ok: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub config_warning: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub facts: Option<HostFacts>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -96,15 +113,23 @@ pub fn decode_response(stdout: &str, expected_id: &str) -> Result<RpcResponse, C
     }
     let payload = stdout
         .lines()
-        .find_map(|line| line.trim().strip_prefix(RPC_RESPONSE_PREFIX))
+        .find_map(|line| {
+            let idx = line.find(RPC_RESPONSE_PREFIX)?;
+            Some(line[idx + RPC_RESPONSE_PREFIX.len()..].trim())
+        })
         .ok_or_else(|| {
             CoreError::Wire("missing ROUTIER1 response frame in remote stdout".to_owned())
         })?;
     let resp: RpcResponse =
         serde_json::from_str(payload).map_err(|e| CoreError::Wire(format!("invalid json: {e}")))?;
     if resp.protocol != PROTOCOL_VERSION {
+        let hint = if resp.protocol > PROTOCOL_VERSION {
+            "upgrade local routier"
+        } else {
+            "upgrade remote routier"
+        };
         return Err(CoreError::Wire(format!(
-            "protocol mismatch: remote={}, local={PROTOCOL_VERSION}",
+            "protocol mismatch: remote={}, local={PROTOCOL_VERSION} ({hint})",
             resp.protocol
         )));
     }

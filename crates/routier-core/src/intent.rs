@@ -46,32 +46,67 @@ pub struct MissingPickHint {
     pub peers: Vec<String>,
 }
 
-/// Resolve an intent query strictly by exact intent ID, intent alias, or exact
-/// tool ID (no substring guessing like `car**go**` matching `go`).
+/// Resolve an intent query by exact intent ID, intent alias, exact tool ID/alias,
+/// or whole-word token match (never substring guessing like `car**go**` -> `go`).
 pub fn resolve_intent<'a>(
     catalog: &'a CompiledCatalog,
     query: &str,
 ) -> Result<&'a ResolvedIntent, CoreError> {
     let q = query.trim().to_ascii_lowercase();
-
-    // 1. Exact intent ID
     if let Some(intent) = catalog.intents.get(&q) {
         return Ok(intent);
     }
-
-    // 2. Exact intent alias
-    for intent in catalog.intents.values() {
-        if intent.aka.iter().any(|a| a.eq_ignore_ascii_case(&q)) {
-            return Ok(intent);
-        }
+    let canon = catalog.resolve_tool_id(&q);
+    if let Some(intent) = catalog
+        .intents
+        .values()
+        .find(|i| i.aka.iter().any(|a| a.eq_ignore_ascii_case(&q)))
+        .or_else(|| {
+            catalog
+                .intents
+                .values()
+                .find(|i| i.picks.contains_key(canon))
+        })
+    {
+        return Ok(intent);
     }
 
-    // 3. Exact canonical tool ID (or tool alias) referenced in an intent's picks
-    let canon_tool = catalog.resolve_tool_id(&q);
+    let tokens: Vec<&str> = q
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .filter(|t| t.len() >= 2)
+        .map(normalize_word)
+        .collect();
+    let (mut best, mut tied) = (None::<(&ResolvedIntent, usize)>, false);
     for intent in catalog.intents.values() {
-        if intent.picks.contains_key(canon_tool) {
-            return Ok(intent);
+        let score: usize = tokens
+            .iter()
+            .map(|tok| {
+                if intent.id.eq_ignore_ascii_case(tok)
+                    || intent.aka.iter().any(|a| a.eq_ignore_ascii_case(tok))
+                {
+                    4
+                } else {
+                    usize::from(intent.picks.contains_key(catalog.resolve_tool_id(tok)))
+                }
+            })
+            .sum();
+        if score == 0 {
+            continue;
         }
+        match best {
+            Some((_, bs)) if score > bs => {
+                best = Some((intent, score));
+                tied = false;
+            }
+            Some((_, bs)) if score == bs => tied = true,
+            None => best = Some((intent, score)),
+            _ => {}
+        }
+    }
+    if let Some((intent, score)) = best
+        && (score >= 4 || !tied)
+    {
+        return Ok(intent);
     }
 
     let mut names: Vec<&str> = catalog.intents.keys().map(String::as_str).collect();
@@ -82,6 +117,20 @@ pub fn resolve_intent<'a>(
     })
 }
 
+fn normalize_word(w: &str) -> &str {
+    match w {
+        "tests" | "testing" => "test",
+        "builds" | "building" | "compile" | "compiling" => "build",
+        "profiling" | "profiler" | "profilers" | "hotspot" | "hotspots" => "profile",
+        "benchmark" | "benchmarks" | "benchmarking" => "bench",
+        "debugging" | "debugger" | "debuggers" => "debug",
+        "searching" | "grep" => "search",
+        "gui" | "screenshot" | "screenshots" | "browser" => "desktop",
+        "hosts" | "ssh" | "fleet" => "remote",
+        other => other,
+    }
+}
+
 /// Evaluate a resolved intent against local host facts, repo context, and
 /// optional cached peer observations.
 pub fn evaluate_intent(
@@ -90,13 +139,14 @@ pub fn evaluate_intent(
     repo: &RepoContext,
     peers: &BTreeMap<String, HostFacts>,
 ) -> EvaluatedIntent {
-    let mut available_here = Vec::new();
-    let mut picks = Vec::new();
-    let mut missing_with_peers = Vec::new();
+    let (mut available_here, mut picks, mut missing_with_peers) =
+        (Vec::new(), Vec::new(), Vec::new());
 
     for pick in intent.picks.values() {
-        if let Some(when) = &pick.when
-            && !matches_when(when, local, repo)
+        if pick
+            .when
+            .as_ref()
+            .is_some_and(|w| !matches_when(w, local, repo))
         {
             continue;
         }

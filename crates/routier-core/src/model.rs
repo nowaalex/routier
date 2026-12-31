@@ -97,8 +97,6 @@ pub struct RepoConfig {
     pub intents: IndexMap<EntityId, IntentSpec>,
     #[serde(default)]
     pub views: IndexMap<EntityId, ViewSpec>,
-    #[serde(default)]
-    pub doctor: IndexMap<EntityId, DoctorRule>,
 }
 
 /// Group metadata or patch with optional parent pointer (`in`) and display `rank`.
@@ -473,6 +471,15 @@ pub struct DoctorScope {
     pub exclude_hosts: Vec<HostId>,
 }
 
+/// Hard GPU filter for `routier pick --gpu` and `[pick.<intent>].require_gpu`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum GpuFilter {
+    Any,
+    Discrete,
+}
+
 /// Declarative host-selection rule for `routier pick <intent>` and `routier guide`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -484,6 +491,12 @@ pub struct PickRule {
     pub require_tags: Vec<EntityId>,
     #[serde(default)]
     pub require_os: Vec<OsKind>,
+    #[serde(default)]
+    pub require_gpu: Option<GpuFilter>,
+    #[serde(default)]
+    pub require_ac: Option<bool>,
+    #[serde(default)]
+    pub min_threads: Option<usize>,
     #[serde(default)]
     pub prefer_tags: Vec<EntityId>,
     #[serde(default)]

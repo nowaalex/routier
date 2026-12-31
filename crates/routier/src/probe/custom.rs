@@ -31,7 +31,6 @@ pub fn evaluate_custom_probes(
     if specs.is_empty() {
         return BTreeMap::new();
     }
-
     let cache_path = cache.probes(machine_id);
     let mut ttl_cache = if fresh {
         ProbeTtlCache::default()
@@ -40,33 +39,25 @@ pub fn evaluate_custom_probes(
             .filter(|c| c.format == CACHE_FORMAT_VERSION)
             .unwrap_or_default()
     };
-
-    let now = now_unix();
-    let mut dirty = false;
-    let mut out = BTreeMap::new();
+    let (now, mut dirty, mut out) = (now_unix(), false, BTreeMap::new());
 
     for (name_id, spec) in specs {
         let name = name_id.as_str();
-        if let Some(when) = spec.when()
-            && !matches_when(when, facts, repo)
-        {
+        if spec.when().is_some_and(|w| !matches_when(w, facts, repo)) {
             continue;
         }
-
         let ttl = match spec {
             CustomProbeSpec::Command { ttl_secs, .. } => ttl_secs.unwrap_or(15),
             _ => 0,
         };
-
         if !fresh
             && ttl > 0
-            && let Some(cached) = ttl_cache.entries.get(name)
-            && now.saturating_sub(cached.checked_at) < ttl
+            && let Some(c) = ttl_cache.entries.get(name)
+            && now.saturating_sub(c.checked_at) < ttl
         {
-            out.insert(name.to_owned(), cached.value.clone());
+            out.insert(name.to_owned(), c.value.clone());
             continue;
         }
-
         let value = run_single_probe(spec, path_index);
         if ttl > 0 {
             ttl_cache.entries.insert(
@@ -80,11 +71,9 @@ pub fn evaluate_custom_probes(
         }
         out.insert(name.to_owned(), value);
     }
-
     if dirty {
         write_cache_best_effort(&cache_path, &ttl_cache);
     }
-
     out
 }
 
@@ -103,24 +92,28 @@ fn run_single_probe(spec: &CustomProbeSpec, path_index: &PathIndex) -> String {
             };
             let prog_path = if Path::new(prog_name).is_absolute() {
                 PathBuf::from(prog_name)
-            } else if let Some(found) = path_index.find_any(std::slice::from_ref(prog_name)) {
-                found.path.clone()
+            } else if let Some(f) = path_index.find_any(std::slice::from_ref(prog_name)) {
+                f.path.clone()
             } else {
                 return fallback;
             };
             let args: Vec<&str> = cmd.iter().skip(1).map(String::as_str).collect();
-            let timeout = Duration::from_millis(timeout_ms.unwrap_or(2000));
-            let Some(res) = run_supervised(&prog_path, &args, timeout, true) else {
+            let Some(res) = run_supervised(
+                &prog_path,
+                &args,
+                Duration::from_millis(timeout_ms.unwrap_or(2000)),
+                true,
+            ) else {
                 return fallback;
             };
             let combined = format!("{}\n{}", res.stdout, res.stderr);
             for rule in rules {
-                let first_ok = combined.contains(&rule.contains);
-                let second_ok = rule
-                    .and_contains
-                    .as_deref()
-                    .is_none_or(|s| combined.contains(s));
-                if first_ok && second_ok {
+                if combined.contains(&rule.contains)
+                    && rule
+                        .and_contains
+                        .as_deref()
+                        .is_none_or(|s| combined.contains(s))
+                {
                     return rule.value.clone();
                 }
             }
@@ -138,17 +131,16 @@ fn run_single_probe(spec: &CustomProbeSpec, path_index: &PathIndex) -> String {
         CustomProbeSpec::FileAccess { path, .. } => {
             let p = expand_home(path);
             if !p.exists() {
-                return "none".to_owned();
-            }
-            if fs::File::open(&p).is_ok() {
-                "ok".to_owned()
+                "none"
+            } else if fs::File::open(&p).is_ok() {
+                "ok"
             } else {
-                "root-only".to_owned()
+                "root-only"
             }
+            .to_owned()
         }
         CustomProbeSpec::FileHash { path, .. } => {
-            let p = expand_home(path);
-            fs::read(&p).map_or_else(|_| String::new(), |b| sha256_short(&b))
+            fs::read(expand_home(path)).map_or_else(|_| String::new(), |b| sha256_short(&b))
         }
         CustomProbeSpec::Env { var, .. } => {
             std::env::var(var).unwrap_or_default().trim().to_owned()
@@ -161,8 +153,7 @@ fn run_single_probe(spec: &CustomProbeSpec, path_index: &PathIndex) -> String {
             ..
         } => {
             let fallback = default.clone().unwrap_or_else(|| "none".to_owned());
-            let p = expand_home(path);
-            let Ok(rd) = fs::read_dir(&p) else {
+            let Ok(rd) = fs::read_dir(expand_home(path)) else {
                 return fallback;
             };
             let mut names: Vec<String> = rd
@@ -184,19 +175,20 @@ fn run_single_probe(spec: &CustomProbeSpec, path_index: &PathIndex) -> String {
 pub fn read_sysctl(key: &str) -> Option<String> {
     #[cfg(target_os = "linux")]
     {
-        let rel = key.replace('.', "/");
-        let path = Path::new("/proc/sys").join(rel);
-        fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
+        fs::read_to_string(Path::new("/proc/sys").join(key.replace('.', "/")))
+            .ok()
+            .map(|s| s.trim().to_owned())
     }
     #[cfg(target_os = "macos")]
     {
-        let res = run_supervised(
+        run_supervised(
             Path::new("/usr/sbin/sysctl"),
             &["-n", key],
             Duration::from_millis(1000),
             false,
-        )?;
-        res.success.then(|| res.stdout.trim().to_owned())
+        )
+        .filter(|r| r.success)
+        .map(|r| r.stdout.trim().to_owned())
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -206,10 +198,8 @@ pub fn read_sysctl(key: &str) -> Option<String> {
 }
 
 fn expand_home(raw: &str) -> PathBuf {
-    if let Some(rest) = raw.strip_prefix("~/").or_else(|| raw.strip_prefix("~\\"))
-        && let Some(home) = home_dir()
-    {
-        return home.join(rest);
-    }
-    PathBuf::from(raw)
+    raw.strip_prefix("~/")
+        .or_else(|| raw.strip_prefix("~\\"))
+        .and_then(|rest| home_dir().map(|h| h.join(rest)))
+        .unwrap_or_else(|| PathBuf::from(raw))
 }

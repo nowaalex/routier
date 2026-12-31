@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -6,160 +7,112 @@ use routier_core::model::UserConfig;
 
 use crate::config::home_dir;
 
-/// Generate a compact, tailored `SKILL.md` reflecting the user's active intents
-/// and single-host vs multi-host setup.
+const AGENT_BASES: &[(&str, &str)] = &[
+    ("agents", ".agents"),
+    ("claude", ".claude"),
+    ("codex", ".codex"),
+    ("gemini", ".gemini/config"),
+    ("opencode", ".config/opencode"),
+    ("cursor", ".cursor"),
+    ("windsurf", ".codeium/windsurf"),
+];
+
+fn skill_dir(home: &Path, rel: &str) -> PathBuf {
+    home.join(rel).join("skills").join("routier")
+}
+
+/// Generate a compact, tailored `SKILL.md` reflecting active intents & fleet mode.
 pub fn generate_skill_md(catalog: &CompiledCatalog, user: &UserConfig, local_host: &str) -> String {
-    let intents: Vec<&str> = catalog.intents.keys().map(String::as_str).collect();
-    let intent_list = intents
-        .iter()
+    let intent_list = catalog
+        .intents
+        .keys()
         .map(|i| format!("`{i}`"))
         .collect::<Vec<_>>()
         .join(", ");
 
-    let host_names: Vec<String> = {
-        let mut h: Vec<String> = user
-            .fleet
-            .hosts
-            .iter()
-            .map(|id| id.as_str().to_owned())
-            .collect();
-        for k in user.hosts.keys() {
-            let s = k.as_str().to_owned();
-            if !h.contains(&s) {
-                h.push(s);
-            }
+    let mut host_names: Vec<String> = user
+        .fleet
+        .hosts
+        .iter()
+        .map(|id| id.as_str().to_owned())
+        .collect();
+    for k in user.hosts.keys() {
+        let s = k.as_str().to_owned();
+        if !host_names.contains(&s) {
+            host_names.push(s);
         }
-        h
-    };
-    let multi_host = host_names.len() > 1;
-
-    let desc = if multi_host {
+    }
+    let multi = host_names.len() > 1;
+    let scope = if multi {
         format!(
-            "Discover installed dev, build, test, profiling, debugging, and search tools plus host roles and caveats across {} via `routier`.",
+            "plus host roles and caveats across {}",
             host_names.join(", ")
         )
     } else {
-        format!(
-            "Discover installed dev, build, test, profiling, debugging, and search tools plus hardware capabilities on {local_host} via `routier`."
-        )
+        format!("plus hardware capabilities on {local_host}")
+    };
+    let has_suffix = if multi {
+        " across all configured hosts (supports aliases)"
+    } else {
+        " (supports aliases)"
     };
 
     let mut out = format!(
-        "<!-- routier-skill v{} -->\n\
-         ---\n\
-         name: routier\n\
-         description: >-\n\
-         \x20 {desc}\n\
-         ---\n\n\
+        "---\nname: routier\ndescription: >-\n  Discover installed dev, build, test, profiling, debugging, and search tools {scope} via `routier`.\n---\n\n\
          # Routier Tooling & Host Inventory\n\n\
          Before probing with `which`, package managers, `lscpu`, or SSH for dev/build/profiling\n\
          tools — or before deciding which tool or host fits a task — run:\n\n\
          - `routier` — this host's CPU/RAM/GPU/power, core tool versions, and installed tools by category\n\
          - `routier for <intent>` — **which installed tool fits which job**, exact commands, and caveats ({intent_list})\n\
          - `routier ls [group]` — inspect the full hierarchical tool tree or drill into one category\n\
-         - `routier has <tool>` — live availability and versions{}\n",
-        env!("CARGO_PKG_VERSION"),
-        if multi_host {
-            " across all configured hosts (supports crate/package aliases)"
-        } else {
-            " (supports crate/package aliases)"
-        }
+         - `routier has <tool...>` — live availability and versions{has_suffix}\n"
     );
-
-    if multi_host {
+    if multi {
         out.push_str(
-            "- `routier pick <intent>` — evidence-based host recommendation (supports `--need <tools>` and `--prefer`)\n\
-             - `routier hosts` — live one-line status of all configured hosts (role, CPU/RAM, load, power, GPU, reachability)\n\
+            "- `routier pick <intent|tool>` — evidence-based host recommendation (`--need`, `--tag`, `--gpu discrete`, `--ac`, `--min-threads`)\n\
+             - `routier hosts` — live status, versions, and errors of all configured hosts\n\
              - `routier guide` — human-readable fleet atlas (host strengths/caveats + task matrix)\n\
              - `routier doctor` — cross-host drift and environment checks\n",
         );
     } else {
         out.push_str("- `routier doctor` — verify configured environment and tool invariants\n");
     }
-
-    out.push_str(
-        "\nPick the right tool for the actual task; do not run profilers or extra analyzers unless needed.\n",
+    let _ = writeln!(
+        out,
+        "\nPick the right tool for the actual task; do not run profilers or extra analyzers unless needed.\n\
+         <!-- routier-skill v{} -->",
+        env!("CARGO_PKG_VERSION")
     );
     out
 }
 
-/// Auto-detect existing coding-agent skill directories under `home` without
-/// creating directories for agents that are not installed.
-///
-/// Always includes `~/.agents/skills/routier` as the canonical cross-agent location,
-/// plus any installed profile matching Claude (`~/.claude`, `~/.claude-*`), Codex,
-/// Gemini/Antigravity, `OpenCode`, Cursor, or Windsurf.
+/// Auto-detect existing coding-agent skill directories under `home`.
 pub fn detect_installed_agent_dirs(home: &Path) -> Vec<PathBuf> {
-    let mut dirs = vec![home.join(".agents").join("skills").join("routier")];
-
-    // Standard single-path agent homes (install only if parent config dir exists)
-    let candidates = [
-        (
-            home.join(".claude"),
-            home.join(".claude").join("skills").join("routier"),
-        ),
-        (
-            home.join(".codex"),
-            home.join(".codex").join("skills").join("routier"),
-        ),
-        (
-            home.join(".gemini").join("config"),
-            home.join(".gemini")
-                .join("config")
-                .join("skills")
-                .join("routier"),
-        ),
-        (
-            home.join(".config").join("opencode"),
-            home.join(".config")
-                .join("opencode")
-                .join("skills")
-                .join("routier"),
-        ),
-        (
-            home.join(".cursor"),
-            home.join(".cursor").join("skills").join("routier"),
-        ),
-        (
-            home.join(".codeium").join("windsurf"),
-            home.join(".codeium")
-                .join("windsurf")
-                .join("skills")
-                .join("routier"),
-        ),
-    ];
-
-    for (marker, target) in candidates {
-        if marker.is_dir() && !dirs.contains(&target) {
-            dirs.push(target);
-        }
-    }
-
-    // Multi-profile Claude directories (e.g. ~/.claude-work, ~/.claude-my-1)
-    if let Ok(rd) = fs::read_dir(home) {
-        let mut extra_claude: Vec<PathBuf> = rd
-            .flatten()
-            .filter_map(|e| {
-                let p = e.path();
-                if !p.is_dir() {
-                    return None;
-                }
-                let name = e.file_name().to_str()?.to_owned();
-                if name.starts_with(".claude-") {
-                    Some(p.join("skills").join("routier"))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        extra_claude.sort();
-        for target in extra_claude {
+    let mut dirs = vec![skill_dir(home, ".agents")];
+    for (_, rel) in &AGENT_BASES[1..] {
+        if home.join(rel).is_dir() {
+            let target = skill_dir(home, rel);
             if !dirs.contains(&target) {
                 dirs.push(target);
             }
         }
     }
-
+    if let Ok(rd) = fs::read_dir(home) {
+        let mut extra: Vec<PathBuf> = rd
+            .flatten()
+            .filter_map(|e| {
+                let p = e.path();
+                (p.is_dir() && e.file_name().to_str()?.starts_with(".claude-"))
+                    .then(|| p.join("skills").join("routier"))
+            })
+            .collect();
+        extra.sort();
+        for t in extra {
+            if !dirs.contains(&t) {
+                dirs.push(t);
+            }
+        }
+    }
     dirs
 }
 
@@ -168,67 +121,28 @@ pub fn skill_target_dirs(agent: &str, custom_dir: Option<&Path>) -> Result<Vec<P
     if let Some(dir) = custom_dir {
         return Ok(vec![dir.to_path_buf()]);
     }
-    let Some(home) = home_dir() else {
-        return Err("could not resolve home directory".to_owned());
-    };
-
-    let targets = match agent {
-        "auto" => detect_installed_agent_dirs(&home),
-        "agents" => vec![home.join(".agents").join("skills").join("routier")],
-        "claude" => vec![home.join(".claude").join("skills").join("routier")],
-        "codex" => vec![home.join(".codex").join("skills").join("routier")],
-        "gemini" => vec![
-            home.join(".gemini")
-                .join("config")
-                .join("skills")
-                .join("routier"),
-        ],
-        "opencode" => vec![
-            home.join(".config")
-                .join("opencode")
-                .join("skills")
-                .join("routier"),
-        ],
-        "cursor" => vec![home.join(".cursor").join("skills").join("routier")],
-        "windsurf" => vec![
-            home.join(".codeium")
-                .join("windsurf")
-                .join("skills")
-                .join("routier"),
-        ],
-        "all" => vec![
-            home.join(".agents").join("skills").join("routier"),
-            home.join(".claude").join("skills").join("routier"),
-            home.join(".codex").join("skills").join("routier"),
-            home.join(".gemini")
-                .join("config")
-                .join("skills")
-                .join("routier"),
-            home.join(".config")
-                .join("opencode")
-                .join("skills")
-                .join("routier"),
-            home.join(".cursor").join("skills").join("routier"),
-        ],
-        other => {
-            return Err(format!(
-                "unknown agent '{other}' (expected: auto, agents, claude, codex, gemini, opencode, cursor, windsurf, all)"
-            ));
-        }
-    };
-    Ok(targets)
+    let home = home_dir().ok_or_else(|| "could not resolve home directory".to_owned())?;
+    match agent {
+        "auto" => Ok(detect_installed_agent_dirs(&home)),
+        "all" => Ok(AGENT_BASES[..6].iter().map(|(_, r)| skill_dir(&home, r)).collect()),
+        other => AGENT_BASES
+            .iter()
+            .find(|(k, _)| *k == other)
+            .map(|(_, r)| vec![skill_dir(&home, r)])
+            .ok_or_else(|| {
+                format!("unknown agent '{other}' (expected: auto, agents, claude, codex, gemini, opencode, cursor, windsurf, all)")
+            }),
+    }
 }
 
-/// Write `SKILL.md` into every selected target directory (copy with version stamp,
-/// avoiding Windows symlink privilege issues).
+/// Write `SKILL.md` into every selected target directory (copy with version stamp).
 pub fn install_skill(
     content: &str,
     agent: &str,
     custom_dir: Option<&Path>,
 ) -> Result<Vec<PathBuf>, String> {
-    let dirs = skill_target_dirs(agent, custom_dir)?;
     let mut installed = Vec::new();
-    for dir in dirs {
+    for dir in skill_target_dirs(agent, custom_dir)? {
         fs::create_dir_all(&dir).map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
         let dest = dir.join("SKILL.md");
         fs::write(&dest, content)
@@ -238,7 +152,6 @@ pub fn install_skill(
     Ok(installed)
 }
 
-/// Status of an installed `SKILL.md` file relative to the freshly generated content.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SkillCheckState {
     UpToDate,
@@ -252,16 +165,35 @@ pub fn check_installed_skills(
     agent: &str,
     custom_dir: Option<&Path>,
 ) -> Result<Vec<(PathBuf, SkillCheckState)>, String> {
-    let dirs = skill_target_dirs(agent, custom_dir)?;
     let mut out = Vec::new();
-    for dir in dirs {
+    for dir in skill_target_dirs(agent, custom_dir)? {
         let dest = dir.join("SKILL.md");
-        let state = match fs::read_to_string(&dest) {
+        let st = match fs::read_to_string(&dest) {
             Ok(existing) if existing == expected => SkillCheckState::UpToDate,
             Ok(_) => SkillCheckState::Stale,
             Err(_) => SkillCheckState::Missing,
         };
-        out.push((dest, state));
+        out.push((dest, st));
     }
     Ok(out)
+}
+
+/// Print skill freshness rows and return `true` iff every target is up-to-date.
+pub fn print_skill_check(expected: &str, agent: &str, dir: Option<&Path>) -> Result<bool, String> {
+    let mut all_ok = true;
+    for (path, st) in check_installed_skills(expected, agent, dir)? {
+        let label = match st {
+            SkillCheckState::UpToDate => "ok   ",
+            SkillCheckState::Stale => {
+                all_ok = false;
+                "stale"
+            }
+            SkillCheckState::Missing => {
+                all_ok = false;
+                "miss "
+            }
+        };
+        println!("{label} {}", path.display());
+    }
+    Ok(all_ok)
 }

@@ -12,6 +12,13 @@
         "type": "string"
       }
     },
+    "extra_tools": {
+      "description": "Extra local tool specs to probe on the remote peer even without synced config.",
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/RpcToolSpec"
+      }
+    },
     "fresh": {
       "type": "boolean",
       "default": false
@@ -56,6 +63,32 @@
       "enum": [
         "facts",
         "has"
+      ]
+    },
+    "RpcToolSpec": {
+      "description": "Lightweight custom-tool descriptor sent over RPC so peers check local\nuser-defined tools without requiring config synchronization.",
+      "type": "object",
+      "properties": {
+        "aka": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "bins": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "type": "string"
+          }
+        },
+        "id": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "id"
       ]
     }
   }

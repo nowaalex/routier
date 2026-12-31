@@ -2,15 +2,15 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use routier_core::doctor::DoctorReport;
-use routier_core::facts::{GpuInfo, GpuMemoryKind, HostFacts, ToolStatus};
+use routier_core::facts::{GpuInfo, GpuMemoryKind, HostFacts, ToolObservation, ToolStatus};
 use routier_core::intent::EvaluatedIntent;
-use routier_core::merge::{CompiledCatalog, ResolvedView};
-use routier_core::model::{DoctorSeverity, RendererKind, UserConfig};
+use routier_core::merge::{CompiledCatalog, ResolvedToolProbe, ResolvedView};
+use routier_core::model::{CustomProbeSpec, DoctorSeverity, RendererKind, UserConfig};
 use routier_core::validate::{PackValidationReport, ValidationSeverity};
 
 use crate::ssh::{HostFetchResult, configured_host_order, format_age};
 
-/// Render the primary summary (`routier` / `routier refresh`) according to the active view.
+/// Render the primary summary (`routier`) according to the active view.
 pub fn render_summary(
     catalog: &CompiledCatalog,
     user: &UserConfig,
@@ -25,6 +25,16 @@ pub fn render_summary(
     }
 }
 
+fn join_truncated(items: &[String], cap: usize, sep: &str, more_suffix: &str) -> String {
+    let shown = &items[..items.len().min(cap)];
+    let rem = items.len().saturating_sub(shown.len());
+    if rem > 0 {
+        format!("{}{sep}+{rem}{more_suffix}", shown.join(sep))
+    } else {
+        shown.join(sep)
+    }
+}
+
 fn render_agent(
     catalog: &CompiledCatalog,
     user: &UserConfig,
@@ -35,7 +45,6 @@ fn render_agent(
     let mut out = String::new();
     let hm = user.hosts.get(facts.host.as_str());
     let role = hm.and_then(|h| h.role.as_deref()).unwrap_or("dev");
-
     let arch_tag = if facts.hw.march.is_empty() {
         facts.arch.as_str()
     } else {
@@ -62,30 +71,15 @@ fn render_agent(
         facts.live.power.display_short(),
     );
 
-    // GPU + summary custom probes line
-    let gpu_text = format_gpus(&facts.hw.gpus);
-    let mut second_parts = vec![format!("gpu:    {gpu_text}")];
-    for (pname, pval) in &facts.probes {
-        let show = user
-            .probes
-            .get(pname.as_str())
-            .is_none_or(routier_core::model::CustomProbeSpec::show_in_summary);
-        if show && !pval.is_empty() {
-            second_parts.push(format!("{pname}={pval}"));
-        }
-    }
-    let _ = writeln!(out, "{}", second_parts.join(" | "));
+    let mut second = vec![format!("gpu:    {}", format_gpus(&facts.hw.gpus))];
+    second.extend(visible_probes(user, facts));
+    let _ = writeln!(out, "{}", second.join(" | "));
 
-    // Core line with versions for core-flagged tools
-    let mut core_vers = Vec::new();
-    let mut core_plain = Vec::new();
+    let (mut core_vers, mut core_plain) = (Vec::new(), Vec::new());
     for (id, tool) in &catalog.tools {
-        let Some(obs) = facts.tools.get(id) else {
+        let Some(obs) = facts.tools.get(id).filter(|o| o.is_available()) else {
             continue;
         };
-        if !obs.is_available() {
-            continue;
-        }
         if tool.core {
             if let Some(v) = &obs.version {
                 core_vers.push(format!("{id}={v}"));
@@ -96,73 +90,50 @@ fn render_agent(
             core_plain.push(id.as_str());
         }
     }
-    if !core_vers.is_empty() || !core_plain.is_empty() {
-        let mut line = String::from("core:   ");
-        line.push_str(&core_vers.join(" | "));
-        if !core_plain.is_empty() {
-            if !core_vers.is_empty() {
-                line.push_str(" | ");
-            }
-            line.push_str(&core_plain.join(", "));
-        }
-        let _ = writeln!(out, "{line}");
+    let mut core_segs = Vec::new();
+    if !core_vers.is_empty() {
+        core_segs.push(core_vers.join(" | "));
+    }
+    if !core_plain.is_empty() {
+        core_segs.push(core_plain.join(", "));
+    }
+    if !core_segs.is_empty() {
+        let _ = writeln!(out, "core:   {}", core_segs.join(" | "));
     }
 
-    // Group installed tools by root group, ordered by view.order -> group.rank
-    let grouped = group_installed_by_root(catalog, facts, view);
     let budget = if all { usize::MAX } else { view.budget_bytes };
-
-    for (root_id, items) in grouped {
+    for (root_id, items) in group_installed_by_root(catalog, facts, view) {
         if root_id == "core" || items.is_empty() {
             continue;
         }
-        let label = format!("{root_id:<7}");
-        let limit = if all {
+        let lim = if all {
             items.len()
         } else {
             view.max_tools_per_group
         };
-
-        let full_line = if items.len() <= limit {
-            format!("{label} {}", items.join(", "))
-        } else {
-            let shown = &items[..limit];
-            let rem = items.len() - limit;
-            format!(
-                "{label} {}, +{rem} -> `routier ls {root_id}`",
-                shown.join(", ")
-            )
-        };
-
-        if !all && out.len() + full_line.len() + 180 > budget {
-            // Budgeted collapse: show top 3 + count + drill-down command
+        let tail = format!(" -> `routier ls {root_id}`");
+        let line = format!("{root_id:<7} {}", join_truncated(&items, lim, ", ", &tail));
+        if !all && out.len() + line.len() + 180 > budget {
             let head = &items[..items.len().min(3)];
             let rem = items.len().saturating_sub(head.len());
             if rem > 0 {
-                let _ = writeln!(
-                    out,
-                    "{label} {} (+{rem} -> `routier ls {root_id}`)",
-                    head.join(", ")
-                );
+                let _ = writeln!(out, "{root_id:<7} {} (+{rem}{tail})", head.join(", "));
             } else {
-                let _ = writeln!(out, "{label} {}", head.join(", "));
+                let _ = writeln!(out, "{root_id:<7} {}", head.join(", "));
             }
         } else {
-            let _ = writeln!(out, "{full_line}");
+            let _ = writeln!(out, "{line}");
         }
     }
 
     if !facts.extra_bins.is_empty() {
         let cap = if all { facts.extra_bins.len() } else { 12 };
-        let shown = &facts.extra_bins[..facts.extra_bins.len().min(cap)];
-        let rem = facts.extra_bins.len().saturating_sub(shown.len());
-        if rem > 0 {
-            let _ = writeln!(out, "extra   {}, +{rem}", shown.join(", "));
-        } else {
-            let _ = writeln!(out, "extra   {}", shown.join(", "));
-        }
+        let _ = writeln!(
+            out,
+            "extra   {}",
+            join_truncated(&facts.extra_bins, cap, ", ", "")
+        );
     }
-
     if let Some(h) = hm
         && !h.avoid.is_empty()
     {
@@ -176,11 +147,11 @@ fn render_agent(
             let pc = user.hosts.get(h.as_str())?;
             let r = pc.role.as_deref().unwrap_or("peer");
             let u: Vec<&str> = pc.unique.iter().take(3).map(String::as_str).collect();
-            if u.is_empty() {
-                Some(format!("{h} ({r})"))
+            Some(if u.is_empty() {
+                format!("{h} ({r})")
             } else {
-                Some(format!("{h} ({r}: {})", u.join(", ")))
-            }
+                format!("{h} ({r}: {})", u.join(", "))
+            })
         })
         .collect();
     if !peers.is_empty() {
@@ -193,7 +164,6 @@ fn render_agent(
         "more:   `routier for <{}>` | `routier ls` | `routier has <tool>` | `routier hosts` | `routier doctor`",
         intents.join("|")
     );
-
     out
 }
 
@@ -215,21 +185,11 @@ fn render_minimal(
         facts.live.free_gib,
         facts.live.power.display_short(),
     );
-
-    let grouped = group_installed_by_root(catalog, facts, view);
-    for (root_id, items) in grouped {
-        if items.is_empty() {
-            continue;
-        }
-        let head = &items[..items.len().min(5)];
-        let rem = items.len().saturating_sub(head.len());
-        if rem > 0 {
-            let _ = writeln!(out, "{root_id:<8} {} +{rem}", head.join(" "));
-        } else {
-            let _ = writeln!(out, "{root_id:<8} {}", head.join(" "));
+    for (root_id, items) in group_installed_by_root(catalog, facts, view) {
+        if !items.is_empty() {
+            let _ = writeln!(out, "{root_id:<8} {}", join_truncated(&items, 5, " ", ""));
         }
     }
-
     if let Some(hm) = user.hosts.get(facts.host.as_str()) {
         for note in &hm.avoid {
             let _ = writeln!(out, "! {note}");
@@ -246,25 +206,16 @@ pub fn render_tree_view(
     filter_group: Option<&str>,
 ) -> String {
     let mut out = String::new();
-
-    // Map group_id -> installed tools directly in that group
-    let mut direct_tools: BTreeMap<&str, Vec<String>> = BTreeMap::new();
+    let mut direct: BTreeMap<&str, Vec<String>> = BTreeMap::new();
     for (id, tool) in &catalog.tools {
-        if let Some(obs) = facts.tools.get(id)
-            && obs.is_available()
-        {
-            let label = match &obs.version {
-                Some(v) => format!("{id}={v}"),
-                None => id.clone(),
-            };
-            direct_tools
-                .entry(tool.group.as_str())
-                .or_default()
-                .push(label);
+        if let Some(obs) = facts.tools.get(id).filter(|o| o.is_available()) {
+            let label = obs
+                .version
+                .as_deref()
+                .map_or_else(|| id.clone(), |v| format!("{id}={v}"));
+            direct.entry(tool.group.as_str()).or_default().push(label);
         }
     }
-
-    // Build children adjacency list sorted by rank
     let mut children: BTreeMap<Option<&str>, Vec<&str>> = BTreeMap::new();
     for g in catalog.groups.values() {
         children
@@ -276,19 +227,16 @@ pub fn render_tree_view(
         list.sort_by_key(|id| catalog.groups.get(*id).map_or(999, |g| g.rank));
     }
 
-    let roots: Vec<&str> = if let Some(fg) = filter_group {
-        if catalog.groups.contains_key(fg) {
-            vec![fg]
-        } else {
+    let roots = match filter_group {
+        Some(fg) if catalog.groups.contains_key(fg) => vec![fg],
+        Some(fg) => {
             let _ = writeln!(out, "Unknown group '{fg}'.");
             return out;
         }
-    } else {
-        children.get(&None).cloned().unwrap_or_default()
+        None => children.get(&None).cloned().unwrap_or_default(),
     };
-
     for root in roots {
-        render_group_node(catalog, &children, &direct_tools, root, 0, &mut out);
+        render_group_node(catalog, &children, &direct, root, 0, &mut out);
     }
     out
 }
@@ -296,49 +244,40 @@ pub fn render_tree_view(
 fn render_group_node(
     catalog: &CompiledCatalog,
     children: &BTreeMap<Option<&str>, Vec<&str>>,
-    direct_tools: &BTreeMap<&str, Vec<String>>,
-    group_id: &str,
+    direct: &BTreeMap<&str, Vec<String>>,
+    gid: &str,
     depth: usize,
     out: &mut String,
 ) {
-    let sub = children.get(&Some(group_id)).map_or(&[][..], Vec::as_slice);
-    let own = direct_tools.get(group_id).map_or(&[][..], Vec::as_slice);
-
-    if own.is_empty() && !subtree_has_tools(children, direct_tools, group_id) {
+    let sub = children.get(&Some(gid)).map_or(&[][..], Vec::as_slice);
+    let own = direct.get(gid).map_or(&[][..], Vec::as_slice);
+    if own.is_empty() && !subtree_has_tools(children, direct, gid) {
         return;
     }
-
     let indent = "  ".repeat(depth);
-    let title = catalog
-        .groups
-        .get(group_id)
-        .map_or(group_id, |g| g.title.as_str());
-
+    let title = catalog.groups.get(gid).map_or(gid, |g| g.title.as_str());
     if sub.is_empty() {
-        let _ = writeln!(out, "{indent}{group_id} ({title}): {}", own.join(", "));
+        let _ = writeln!(out, "{indent}{gid} ({title}): {}", own.join(", "));
     } else {
-        let _ = writeln!(out, "{indent}{group_id} ({title})");
+        let _ = writeln!(out, "{indent}{gid} ({title})");
         if !own.is_empty() {
             let _ = writeln!(out, "{indent}  {}", own.join(", "));
         }
         for child in sub {
-            render_group_node(catalog, children, direct_tools, child, depth + 1, out);
+            render_group_node(catalog, children, direct, child, depth + 1, out);
         }
     }
 }
 
 fn subtree_has_tools(
     children: &BTreeMap<Option<&str>, Vec<&str>>,
-    direct_tools: &BTreeMap<&str, Vec<String>>,
-    group_id: &str,
+    direct: &BTreeMap<&str, Vec<String>>,
+    gid: &str,
 ) -> bool {
-    if direct_tools.get(group_id).is_some_and(|v| !v.is_empty()) {
-        return true;
-    }
-    children.get(&Some(group_id)).is_some_and(|subs| {
-        subs.iter()
-            .any(|c| subtree_has_tools(children, direct_tools, c))
-    })
+    direct.get(gid).is_some_and(|v| !v.is_empty())
+        || children
+            .get(&Some(gid))
+            .is_some_and(|s| s.iter().any(|c| subtree_has_tools(children, direct, c)))
 }
 
 fn group_installed_by_root(
@@ -348,26 +287,29 @@ fn group_installed_by_root(
 ) -> Vec<(String, Vec<String>)> {
     let mut map: BTreeMap<String, Vec<String>> = BTreeMap::new();
     for (id, tool) in &catalog.tools {
-        if let Some(obs) = facts.tools.get(id)
-            && obs.is_available()
+        if facts
+            .tools
+            .get(id)
+            .is_some_and(ToolObservation::is_available)
         {
             let root = catalog.root_group_of(&tool.group).to_owned();
-            if !view.roots.is_empty() && !view.roots.iter().any(|r| r == &root) {
-                continue;
+            if view.roots.is_empty() || view.roots.contains(&root) {
+                map.entry(root).or_default().push(id.clone());
             }
-            map.entry(root).or_default().push(id.clone());
         }
     }
-
     let mut pairs: Vec<(String, Vec<String>)> = map.into_iter().collect();
     pairs.sort_by_key(|(id, _)| {
-        let custom_pos = view
+        let pos = view
             .order
             .iter()
             .position(|o| o == id)
             .unwrap_or(usize::MAX);
-        let rank = catalog.groups.get(id).map_or(999, |g| g.rank);
-        (custom_pos, rank, id.clone())
+        (
+            pos,
+            catalog.groups.get(id).map_or(999, |g| g.rank),
+            id.clone(),
+        )
     });
     pairs
 }
@@ -376,16 +318,12 @@ fn group_installed_by_root(
 pub fn render_intent(eval: &EvaluatedIntent) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "[{}] {}", eval.id, eval.title);
-    let _ = writeln!(
-        out,
-        "here: {}",
-        if eval.available_here.is_empty() {
-            "none".to_owned()
-        } else {
-            eval.available_here.join(", ")
-        }
-    );
-
+    let here = if eval.available_here.is_empty() {
+        "none".to_owned()
+    } else {
+        eval.available_here.join(", ")
+    };
+    let _ = writeln!(out, "here: {here}");
     for p in &eval.picks {
         let tag = if p.third_party {
             format!(" [{}]", p.source)
@@ -400,10 +338,9 @@ pub fn render_intent(eval: &EvaluatedIntent) -> String {
             let _ = writeln!(out, "  * {}{ver}: {}{tag}", p.tool_id, p.reason);
         }
         for run in &p.run {
-            let _ = writeln!(out, "    $ {run}");
+            let _ = writeln!(out, "    $ {run}{tag}");
         }
     }
-
     for n in &eval.notes {
         let tag = if n.third_party {
             format!(" [{}]", n.source)
@@ -412,7 +349,6 @@ pub fn render_intent(eval: &EvaluatedIntent) -> String {
         };
         let _ = writeln!(out, "  ! {}{tag}", n.text);
     }
-
     for m in &eval.missing_with_peers {
         let _ = writeln!(
             out,
@@ -421,7 +357,6 @@ pub fn render_intent(eval: &EvaluatedIntent) -> String {
             m.peers.join(", ")
         );
     }
-
     out
 }
 
@@ -439,32 +374,33 @@ pub fn render_has(
         } else {
             format!("{raw}->{canon}")
         };
-        let mut parts = Vec::new();
-        for hr in results {
-            let txt = if hr.online {
-                if let Some(obs) = hr.which.get(raw) {
-                    obs.display_value().to_owned()
-                } else if let Some(obs) = hr.facts.as_ref().and_then(|f| f.tools.get(canon)) {
-                    obs.display_value().to_owned()
+        let parts: Vec<String> = results
+            .iter()
+            .map(|hr| {
+                let txt = if hr.online {
+                    hr.which
+                        .get(raw)
+                        .or_else(|| hr.facts.as_ref().and_then(|f| f.tools.get(canon)))
+                        .map_or_else(|| "no".to_owned(), |o| o.display_value().to_owned())
+                } else if let Some(facts) = &hr.facts {
+                    let age = hr.received_at.map_or_else(|| "?".to_owned(), format_age);
+                    if let Some(obs) = facts
+                        .tools
+                        .get(canon)
+                        .filter(|o| o.status == ToolStatus::Present)
+                    {
+                        format!("{} [cached {age}]", obs.display_value())
+                    } else if catalog.tools.contains_key(canon) {
+                        format!("no [cached {age}]")
+                    } else {
+                        format!("?(untracked) [cached {age}]")
+                    }
                 } else {
-                    "no".to_owned()
-                }
-            } else if let Some(facts) = &hr.facts {
-                let age = hr.received_at.map_or_else(|| "?".to_owned(), format_age);
-                if let Some(obs) = facts.tools.get(canon)
-                    && obs.status == ToolStatus::Present
-                {
-                    format!("{} [cached {age}]", obs.display_value())
-                } else if catalog.tools.contains_key(canon) {
-                    format!("no [cached {age}]")
-                } else {
-                    format!("?(untracked) [cached {age}]")
-                }
-            } else {
-                "?(offline)".to_owned()
-            };
-            parts.push(format!("{}: {txt}", hr.host));
-        }
+                    "?(offline)".to_owned()
+                };
+                format!("{}: {txt}", hr.host)
+            })
+            .collect();
         let _ = writeln!(out, "{label:<22} {}", parts.join(" | "));
     }
     out
@@ -473,6 +409,7 @@ pub fn render_has(
 /// Render `routier hosts`.
 pub fn render_hosts(user: &UserConfig, local_host: &str, results: &[HostFetchResult]) -> String {
     let mut out = String::new();
+    let local_ver = env!("CARGO_PKG_VERSION");
     for hr in results {
         let mark = if hr.host == local_host { "*" } else { " " };
         let role = user
@@ -480,8 +417,26 @@ pub fn render_hosts(user: &UserConfig, local_host: &str, results: &[HostFetchRes
             .get(hr.host.as_str())
             .and_then(|h| h.role.as_deref())
             .unwrap_or("dev");
+        let tags_str = user
+            .hosts
+            .get(hr.host.as_str())
+            .filter(|h| !h.tags.is_empty())
+            .map_or_else(String::new, |h| {
+                format!(
+                    " tags=[{}]",
+                    h.tags
+                        .iter()
+                        .map(routier_core::types::EntityId::as_str)
+                        .collect::<Vec<_>>()
+                        .join(",")
+                )
+            });
         let Some(f) = &hr.facts else {
-            let _ = writeln!(out, "{mark} {:<18} {role:<22} OFFLINE", hr.host);
+            let reason = hr
+                .error
+                .as_deref()
+                .map_or_else(String::new, |e| format!(" ({e})"));
+            let _ = writeln!(out, "{mark} {:<18} {role:<22} OFFLINE{reason}", hr.host);
             continue;
         };
         let load = f
@@ -489,31 +444,32 @@ pub fn render_hosts(user: &UserConfig, local_host: &str, results: &[HostFetchRes
             .load_1m
             .map_or_else(|| "-".to_owned(), |l| format!("{l:.2}"));
         let status = if hr.online {
-            "up".to_owned()
+            match hr.routier_version.as_deref() {
+                Some(v) if v != local_ver => format!("up v{v} != local {local_ver}"),
+                Some(v) => format!("up v{v}"),
+                None => "up".to_owned(),
+            }
         } else {
             let age = hr.received_at.map_or_else(|| "?".to_owned(), format_age);
-            format!("offline ({age})")
+            let reason = hr
+                .error
+                .as_deref()
+                .map_or_else(String::new, |e| format!(": {e}"));
+            format!("offline {age}{reason}")
         };
-        let probe_bits: Vec<String> = f
-            .probes
-            .iter()
-            .filter(|(k, v)| {
-                !v.is_empty()
-                    && user
-                        .probes
-                        .get(k.as_str())
-                        .is_none_or(routier_core::model::CustomProbeSpec::show_in_summary)
-            })
-            .map(|(k, v)| format!("{k}={v}"))
-            .collect();
-        let probes_str = if probe_bits.is_empty() {
+        let probes = visible_probes(user, f);
+        let pstr = if probes.is_empty() {
             String::new()
         } else {
-            format!(" {}", probe_bits.join(" "))
+            format!(" {}", probes.join(" "))
         };
+        let wstr = hr
+            .config_warning
+            .as_deref()
+            .map_or_else(String::new, |w| format!(" [! {w}]"));
         let _ = writeln!(
             out,
-            "{mark} {:<18} {role:<22} {}t/{:.1}G free={:.1}G load={load} {:<8}{probes_str} gpu={} [{status}]",
+            "{mark} {:<18} {role:<22} {}t/{:.1}G free={:.1}G load={load} {:<8}{pstr}{tags_str} gpu={} [{status}]{wstr}",
             hr.host,
             f.hw.threads,
             f.hw.mem_gib,
@@ -530,17 +486,27 @@ pub fn render_doctor(report: &DoctorReport) -> String {
     let mut out = String::new();
     let total = report.online.len() + report.offline.len();
     if report.findings.is_empty() {
-        let _ = writeln!(
-            out,
-            "ok ({}/{total} hosts up; all configured checks aligned)",
-            report.online.len()
-        );
+        if report.checks_run == 0 {
+            let _ = writeln!(
+                out,
+                "no doctor checks configured ({}/{total} hosts up; add [doctor.*] rules in config.toml or run `routier has <tool>`)",
+                report.online.len()
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "ok ({}/{total} hosts up; {} checks passed)",
+                report.online.len(),
+                report.checks_run
+            );
+        }
         return out;
     }
     for f in &report.findings {
-        let marker = match f.severity {
-            DoctorSeverity::Error => "!",
-            DoctorSeverity::Warn => "~",
+        let marker = if f.severity == DoctorSeverity::Error {
+            "!"
+        } else {
+            "~"
         };
         let _ = writeln!(out, "{marker} [{}] {}", f.rule, f.message);
         if let Some(fix) = &f.fix {
@@ -562,10 +528,10 @@ pub fn render_why(catalog: &CompiledCatalog, facts: &HostFacts, query: &str) -> 
         }
         if let Some(p) = &tool.probe {
             match p {
-                routier_core::merge::ResolvedToolProbe::Builtin { id } => {
+                ResolvedToolProbe::Builtin { id } => {
                     let _ = writeln!(out, "probe:      {id}");
                 }
-                routier_core::merge::ResolvedToolProbe::UserCmd { args } => {
+                ResolvedToolProbe::UserCmd { args } => {
                     let _ = writeln!(out, "probe:      user-cmd ({})", args.join(" "));
                 }
             }
@@ -597,7 +563,6 @@ pub fn render_why(catalog: &CompiledCatalog, facts: &HostFacts, query: &str) -> 
     } else {
         let _ = writeln!(out, "observed:   absent");
     }
-
     out
 }
 
@@ -610,9 +575,10 @@ pub fn render_pack_validation(reports: &[PackValidationReport]) -> String {
         } else {
             let _ = writeln!(out, "FAIL {}", r.pack_id);
             for issue in &r.issues {
-                let tag = match issue.severity {
-                    ValidationSeverity::Error => "error",
-                    ValidationSeverity::Warn => "warn",
+                let tag = if issue.severity == ValidationSeverity::Error {
+                    "error"
+                } else {
+                    "warn"
                 };
                 let _ = writeln!(out, "  {tag} [{}]: {}", issue.path, issue.message);
             }
@@ -621,16 +587,29 @@ pub fn render_pack_validation(reports: &[PackValidationReport]) -> String {
     out
 }
 
-fn format_gpus(gpus: &[GpuInfo]) -> String {
+pub fn visible_probes(user: &UserConfig, facts: &HostFacts) -> Vec<String> {
+    facts
+        .probes
+        .iter()
+        .filter(|(k, v)| {
+            !v.is_empty()
+                && user
+                    .probes
+                    .get(k.as_str())
+                    .is_none_or(CustomProbeSpec::show_in_summary)
+        })
+        .map(|(k, v)| format!("{k}={v}"))
+        .collect()
+}
+
+pub fn format_gpus(gpus: &[GpuInfo]) -> String {
     if gpus.is_empty() {
         return "none".to_owned();
     }
     gpus.iter()
         .map(|g| match (g.memory_kind, g.total_mib) {
             (GpuMemoryKind::Unified, _) => format!("{} (unified)", g.name),
-            (_, Some(mib)) if mib >= 1024 => {
-                format!("{} ({:.1}G)", g.name, mib as f64 / 1024.0)
-            }
+            (_, Some(mib)) if mib >= 1024 => format!("{} ({:.1}G)", g.name, mib as f64 / 1024.0),
             _ => g.name.clone(),
         })
         .collect::<Vec<_>>()

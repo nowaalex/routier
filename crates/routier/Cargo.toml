@@ -21,7 +21,7 @@ clap_complete.workspace = true
 etcetera.workspace = true
 indexmap.workspace = true
 process-wrap.workspace = true
-routier-core = { version = "0.2.0", path = "../routier-core" }
+routier-core = { version = "0.3.0", path = "../routier-core" }
 schemars = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

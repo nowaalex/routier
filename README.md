@@ -82,19 +82,19 @@ routier bootstrap <host> --copy-config
 |---|---|
 | `routier` | Compact host hardware/GPU/power summary and categorized tools (`--view agent\|tree\|minimal`, `--all`) |
 | `routier ls [group]` | Full hierarchical tool tree (or drill into one branch like `routier ls rust`) |
-| `routier for <intent>` | Installed tool picks, exact commands, caveats, and peer hints (`routier for list` to list all) |
+| `routier for <intent>` | Installed tool picks, exact commands, caveats, and peer hints (`routier for list`, natural phrases supported) |
 | `routier guide` | Human-readable fleet atlas: host strengths/caveats + task-to-host matrix |
-| `routier pick [intent]` | Evidence-based host recommendation (`--need <tools>`, `--tag`, `--prefer`) |
+| `routier pick [intent\|tool]` | Evidence-based host recommendation (`--need`, `--tag`, `--gpu any\|discrete`, `--ac`, `--min-threads`, `--prefer`) |
 | `routier has <tool...>` | Live availability and versions across local + fleet hosts (supports package/crate aliases) |
-| `routier hosts` | Parallel live status of all configured SSH hosts with offline cache fallback |
-| `routier doctor` | Declarative cross-host drift, sysctl, env, and custom service checks |
+| `routier hosts` (alias: `fleet`) | Parallel live status, versions, hardware, and offline causes of configured SSH hosts (`--full` for full JSON facts) |
+| `routier doctor` | Declarative cross-host drift, sysctl, env (SHA-256 redacted), and custom service checks |
 | `routier why <tool>` | Provenance chain and detection details (`Metadata` vs `Subprocess` vs `Cache`) |
-| `routier refresh` | Rebuild version and GPU caches |
-| `routier pack list\|check [file]` | List active packs or validate & leak-scan a shareable pack |
+| `routier config [example\|check\|path]` | Print annotated TOML cheat sheet, validate active config, or show config path |
+| `routier pack list\|check [file]` | List active packs or validate & leak-scan a shareable pack (`validate` alias) |
 | `routier trust [path]` | Approve or revoke a repo-local `.routier.toml` by SHA-256 digest |
-| `routier setup [--discover]` | One-command onboarding: starter config (with SSH/Tailscale discovery) + agent skills |
-| `routier bootstrap <host>` | Install `routier` onto a remote SSH peer (streams local binary if same OS/arch) |
-| `routier skill install\|print` | Auto-detect installed coding agents and install/check tailored `SKILL.md` (`--agent auto`, `--check`) |
+| `routier setup [--discover\|--check]` | One-command onboarding: starter config (with SSH/Tailscale discovery) + agent skills |
+| `routier bootstrap <host>\|--all` (alias: `upgrade`) | Install/upgrade `routier` on remote SSH peer(s), register them in config, and optionally `--copy-config` |
+| `routier skill install\|check\|print` | Auto-detect installed coding agents and install/check tailored `SKILL.md` (`--agent auto`) |
 
 Pass `--json` to any read command for machine-readable output, `--fresh` to bypass caches, or `--offline` to skip SSH.
 

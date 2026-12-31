@@ -3,3 +3,8 @@ allow-unwrap-in-tests = true
 allow-expect-in-tests = true
 allow-panic-in-tests = true
 allow-indexing-slicing-in-tests = true
+disallowed-types = [
+    { path = "serde_json::Value", reason = "use strictly typed structs with serde::Deserialize/Serialize instead of dynamic JSON values" },
+    { path = "toml::Value", reason = "use strictly typed structs with deny_unknown_fields instead of dynamic TOML values" },
+    { path = "toml::Table", reason = "use strictly typed structs instead of dynamic TOML tables" },
+]

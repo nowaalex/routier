@@ -1,136 +1,126 @@
 use std::collections::BTreeMap;
+use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
+use clap::{CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
+use indexmap::IndexMap;
+use serde::Serialize;
 
 use routier_core::doctor::{HostDoctorSnapshot, evaluate_doctor};
+use routier_core::facts::{GpuInfo, HostFacts, ToolObservation};
 use routier_core::intent::{evaluate_intent, resolve_intent};
-use routier_core::model::{PackFile, PickSortKey};
-use routier_core::pick::{PickRequest, evaluate_pick};
-use routier_core::types::SCHEMA_VERSION;
+use routier_core::merge::ResolvedTool;
+use routier_core::model::{DoctorAssert, GpuFilter, HostConfig, PackFile, PickSortKey};
+use routier_core::pick::{PickReport, PickRequest, evaluate_pick};
+use routier_core::types::{EntityId, SCHEMA_VERSION};
 use routier_core::validate::{LeakScanContext, validate_pack};
 use routier_core::wire::{
-    MAX_RPC_REQUEST_BYTES, PROTOCOL_VERSION, RpcOp, RpcRequest, RpcResponse, encode_response,
+    MAX_RPC_REQUEST_BYTES, PROTOCOL_VERSION, RpcOp, RpcRequest, RpcResponse, RpcToolSpec,
+    encode_response,
 };
 
-use crate::bootstrap::run_bootstrap;
+use crate::bootstrap::{BootstrapOptions, run_bootstrap, run_bootstrap_all};
 use crate::builtins::all_builtin_packs;
-use crate::config::{find_repo_root, load_environment};
-use crate::guide::{build_pick_candidates, render_guide, render_pick};
-use crate::probe::{ProbeOptions, check_specific_tools, collect_local_facts};
+use crate::config::{LoadedEnv, find_repo_root, load_environment, load_environment_lenient};
+use crate::guide::{build_guide_tasks, build_pick_candidates, render_guide, render_pick};
+use crate::probe::{ProbeOptions, check_specific_tools, collect_local_facts, hash_env_value};
 use crate::render::{
     render_doctor, render_has, render_hosts, render_intent, render_pack_validation, render_summary,
     render_tree_view, render_why,
 };
-use crate::setup::{render_starter_config, run_setup};
-use crate::skill::{SkillCheckState, check_installed_skills, generate_skill_md, install_skill};
-use crate::ssh::{FetchOptions, fetch_fleet, load_cached_peers};
+use crate::setup::{run_config, run_setup};
+use crate::skill::{generate_skill_md, install_skill, print_skill_check};
+use crate::ssh::{
+    FetchOptions, HostFetchResult, fetch_fleet, load_cached_peers, resolve_local_host_key,
+};
 use crate::trust::TrustStore;
 
-/// Routier — live hardware, toolchain, and multi-host capability registry for coding agents.
+type CliRes<T = i32> = Result<T, Box<dyn Error>>;
+
+/// Live hardware, toolchain, and multi-host capability registry for coding agents.
 #[derive(Debug, Parser)]
 #[command(name = "routier", version, about)]
 pub struct Cli {
-    /// Emit versioned JSON output
+    /// Emit compact JSON output
     #[arg(long, global = true)]
     pub json: bool,
-
     /// Bypass version/GPU/probe caches and probe fresh
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide_short_help = true)]
     pub fresh: bool,
-
     /// Never open SSH connections; use local cache only
-    #[arg(long, global = true)]
+    #[arg(long, global = true, hide_short_help = true)]
     pub offline: bool,
-
-    /// Render view / skin name (e.g. agent, tree, minimal)
-    #[arg(long, global = true)]
+    /// Render view name (`agent`, `tree`, `minimal`)
+    #[arg(long)]
     pub view: Option<String>,
-
     /// Show all tools without collapsing under byte budget
-    #[arg(long, global = true)]
+    #[arg(long)]
     pub all: bool,
-
     #[command(subcommand)]
     pub command: Option<Commands>,
 }
 
-/// CLI preference override for `routier pick --prefer`.
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub enum PreferOpt {
-    Tags,
-    Ac,
-    FreeRam,
-    LowLoad,
-    Threads,
-}
-
-impl From<PreferOpt> for PickSortKey {
-    fn from(value: PreferOpt) -> Self {
-        match value {
-            PreferOpt::Tags => Self::PreferTags,
-            PreferOpt::Ac => Self::AcPower,
-            PreferOpt::FreeRam => Self::AvailableMemoryDesc,
-            PreferOpt::LowLoad => Self::LowLoad,
-            PreferOpt::Threads => Self::ThreadsDesc,
-        }
-    }
-}
-
 #[derive(Debug, Subcommand)]
 pub enum Commands {
-    /// Show full hierarchical tool tree (optionally filtered to one group)
-    Ls { group: Option<String> },
-
-    /// Recommend tools, exact commands, and caveats for a workflow intent
-    For { intent: Option<String> },
-
-    /// Human-readable fleet atlas: what each host is for and where to run each task
-    Guide,
-
-    /// Evidence-based host recommendation for a task or set of required tools
+    /// Show hierarchical tool tree (optionally filtered to one group)
+    #[command(alias = "list")]
+    Ls {
+        group: Option<String>,
+        #[arg(long)]
+        all: bool,
+    },
+    /// Recommended tools, commands, and caveats (`build|test|rust|web|python|go|search|profile|bench|debug|desktop|remote`)
+    For {
+        #[arg(num_args = 0..)]
+        intent: Vec<String>,
+    },
+    /// Human-readable fleet atlas: host roles, caveats, and task matrix
+    Guide {
+        #[arg(long)]
+        full: bool,
+    },
+    /// Pick best host for a tool or task (e.g. `pick docker`, `pick --gpu discrete`, `pick --need cargo`)
     Pick {
-        /// Optional intent name (loads `[pick.<intent>]` rules if defined)
-        intent: Option<String>,
-        /// Comma-separated required tool IDs or aliases (e.g. `--need docker,chrome`)
+        #[arg(num_args = 0..)]
+        intent: Vec<String>,
         #[arg(long, value_delimiter = ',')]
         need: Vec<String>,
-        /// Comma-separated required host tags (e.g. `--tag linux,builder`)
         #[arg(long, value_delimiter = ',')]
         tag: Vec<String>,
-        /// Priority preference override
-        #[arg(long, value_enum)]
-        prefer: Option<PreferOpt>,
+        #[arg(long)]
+        gpu: Option<String>,
+        #[arg(long)]
+        ac: bool,
+        #[arg(long)]
+        min_threads: Option<usize>,
+        #[arg(long)]
+        prefer: Option<String>,
     },
-
-    /// Check live availability and versions of one or more tools across hosts
+    /// Check live availability and versions of tools across hosts
     Has {
         #[arg(required = true)]
         tools: Vec<String>,
     },
-
-    /// Live one-line status of all configured hosts
-    Hosts,
-
-    /// Evaluate declarative cross-host drift and environment checks
+    /// Live status, versions, hardware, and errors of configured hosts
+    #[command(visible_alias = "fleet", alias = "host")]
+    Hosts {
+        #[arg(long)]
+        full: bool,
+    },
+    /// Evaluate cross-host drift and environment checks
     Doctor,
-
-    /// Explain where a tool definition came from and how it was detected
+    /// Explain tool provenance, aliases, and detection path
     Why { tool: String },
-
-    /// Rebuild local version and GPU caches and print fresh summary
-    Refresh,
-
     /// Manage and validate shareable tool packs
     Pack {
         #[command(subcommand)]
         action: PackCmd,
     },
-
-    /// Trust or revoke a repo-local `.routier.toml` file by SHA-256 digest
+    /// Trust or revoke a repo-local `.routier.toml` by SHA-256
     Trust {
         path: Option<PathBuf>,
         #[arg(long)]
@@ -138,586 +128,679 @@ pub enum Commands {
         #[arg(long)]
         list: bool,
     },
-
-    /// Generate, check, or install a tailored SKILL.md for coding agents
+    /// Generate, check, or install `SKILL.md` for coding agents
+    #[command(alias = "skills")]
     Skill {
         #[command(subcommand)]
         action: SkillCmd,
     },
-
-    /// One-command onboarding: create config, optionally discover SSH peers, and install agent skills
+    /// First-run onboarding: create config, discover peers, and install/check skills
+    #[command(alias = "init")]
     Setup {
-        /// Scan `~/.ssh/config` and `tailscale` for candidate SSH hosts
         #[arg(long)]
         discover: bool,
-        /// Overwrite an existing config file
         #[arg(long)]
         force: bool,
+        #[arg(long)]
+        check: bool,
     },
-
-    /// Install `routier` onto a remote SSH peer (streams local binary if same OS/arch)
+    /// Install or upgrade `routier` on SSH peer(s) and register them in config
+    #[command(visible_alias = "upgrade")]
     Bootstrap {
-        /// Target host ID (or SSH alias)
-        host: String,
-        /// Remote install path override (defaults to `.local/bin/routier`)
+        host: Option<String>,
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        ssh: Option<String>,
         #[arg(long)]
         bin: Option<String>,
-        /// Also sync local `~/.config/routier/config.toml` to the remote host
         #[arg(long)]
         copy_config: bool,
-    },
-
-    /// Write a starter `~/.config/routier/config.toml`
-    Init {
         #[arg(long)]
         force: bool,
     },
-
-    /// Generate shell completion script
+    /// Show config cheat sheet (`example`), validate (`check`), or print `path`
+    Config {
+        #[command(subcommand)]
+        action: Option<ConfigCmd>,
+    },
+    /// Generate shell completions
     Completions { shell: Shell },
-
-    /// Print or write JSON Schemas for packs, config, and wire protocol
+    /// Print or write JSON Schemas (`config`, `pack`, `repo`, `rpc-request`, `rpc-response`)
     #[cfg(feature = "schema")]
     Schema {
+        target: Option<String>,
         #[arg(long)]
         write_dir: Option<PathBuf>,
     },
-
-    /// Internal SSH wire RPC endpoint (reads JSON from stdin, writes `ROUTIER1 ` line)
     #[command(name = "_rpc", hide = true)]
     Rpc,
 }
 
 #[derive(Debug, Subcommand)]
 pub enum PackCmd {
-    /// List active packs in priority order
     List,
-    /// Validate built-in packs or a specific pack TOML file (including leak checks)
-    Check { path: Option<PathBuf> },
+    #[command(alias = "validate")]
+    Check {
+        path: Option<PathBuf>,
+    },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum SkillCmd {
-    /// Print generated SKILL.md to stdout
     Print,
-    /// Install SKILL.md into detected coding-agent directories (copy with version stamp)
-    Install {
-        /// Target agent: auto | agents | claude | codex | gemini | opencode | cursor | windsurf | all
+    Check {
         #[arg(long, default_value = "auto")]
         agent: String,
-        /// Explicit destination directory override
         #[arg(long)]
         dir: Option<PathBuf>,
-        /// Check whether installed skills are up-to-date without writing files
+    },
+    Install {
+        #[arg(long, default_value = "auto")]
+        agent: String,
+        #[arg(long)]
+        dir: Option<PathBuf>,
         #[arg(long)]
         check: bool,
+        #[arg(long)]
+        force: bool,
     },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ConfigCmd {
+    Example,
+    Check,
+    Path,
+}
+
+#[derive(Serialize)]
+struct SummaryJson<'a> {
+    schema: u32,
+    host: &'a str,
+    meta: Option<&'a HostConfig>,
+    facts: &'a HostFacts,
+    warnings: &'a [String],
+}
+
+#[derive(Serialize)]
+struct HostLiveJson<'a> {
+    threads: usize,
+    mem_gib: f64,
+    free_gib: f64,
+    load_1m: Option<f64>,
+    power: String,
+    gpus: &'a [GpuInfo],
+    probes: &'a BTreeMap<String, String>,
+}
+
+#[derive(Serialize)]
+struct HostSummaryJson<'a> {
+    host: &'a str,
+    online: bool,
+    routier_version: Option<&'a str>,
+    role: &'a str,
+    tags: &'a [EntityId],
+    received_at: Option<u64>,
+    live: Option<HostLiveJson<'a>>,
+    error: Option<&'a str>,
+    config_warning: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    facts: Option<&'a HostFacts>,
+}
+
+#[derive(Serialize)]
+struct GuideJson<'a> {
+    hosts: Vec<HostSummaryJson<'a>>,
+    tasks: IndexMap<String, PickReport>,
+}
+
+#[derive(Serialize)]
+struct WhyJson<'a> {
+    query: &'a str,
+    canonical: &'a str,
+    spec: Option<&'a ResolvedTool>,
+    observed: Option<&'a ToolObservation>,
 }
 
 /// Entrypoint returning POSIX exit code: `0` ok, `1` findings, `2` error.
 pub fn run() -> i32 {
-    let cli = Cli::parse();
-    match execute(cli) {
+    match execute(Cli::parse()) {
         Ok(code) => code,
         Err(msg) => {
-            eprintln!("error: {msg}");
+            let _ = writeln!(io::stderr(), "error: {msg}");
             2
         }
     }
 }
 
-fn execute(cli: Cli) -> Result<i32, String> {
-    let cwd = std::env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?;
+fn execute(mut cli: Cli) -> CliRes {
+    let cwd = std::env::current_dir()?;
     let repo_root = find_repo_root(&cwd);
+    let rr = repo_root.as_deref();
 
-    match cli.command {
+    let cmd = match cli.command.take() {
         Some(Commands::Completions { shell }) => {
-            let mut cmd = Cli::command();
-            clap_complete::generate(shell, &mut cmd, "routier", &mut io::stdout());
-            Ok(0)
+            clap_complete::generate(shell, &mut Cli::command(), "routier", &mut io::stdout());
+            return Ok(0);
         }
         #[cfg(feature = "schema")]
-        Some(Commands::Schema { write_dir }) => cmd_schema(write_dir.as_deref()),
-        Some(Commands::Init { force }) => cmd_init(force),
-        Some(Commands::Setup { discover, force }) => run_setup(&cwd, discover, force),
-        other => execute_with_env(
-            Cli {
-                command: other,
-                ..cli
-            },
-            &cwd,
-            repo_root.as_deref(),
-        ),
+        Some(Commands::Schema { target, write_dir }) => {
+            return cmd_schema(target.as_deref(), write_dir.as_deref());
+        }
+        Some(Commands::Setup {
+            discover,
+            force,
+            check,
+        }) => return run_setup(&cwd, discover, force, check),
+        Some(Commands::Config { action }) => {
+            let mode = match action.unwrap_or(ConfigCmd::Example) {
+                ConfigCmd::Example => "example",
+                ConfigCmd::Check => "check",
+                ConfigCmd::Path => "path",
+            };
+            return run_config(&cwd, mode);
+        }
+        Some(Commands::Rpc) => return cmd_rpc(&cwd, rr),
+        other => other,
+    };
+
+    let env = load_environment(&cwd)?;
+    if let Some(n) = &env.untrusted_repo_notice {
+        let _ = writeln!(io::stderr(), "note: {n}");
     }
-}
+    for w in &env.catalog.warnings {
+        let _ = writeln!(io::stderr(), "warning: {w}");
+    }
+    let styled = !cli.json && io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
 
-fn execute_with_env(cli: Cli, cwd: &Path, repo_root: Option<&Path>) -> Result<i32, String> {
-    let env = load_environment(cwd).map_err(|e| e.to_string())?;
-    let cache = env.paths.cache();
-    let use_tty_style =
-        !cli.json && io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
-
-    match cli.command {
-        Some(Commands::Rpc) => cmd_rpc(&env, repo_root),
+    match cmd {
         Some(Commands::Pack { action }) => cmd_pack(&env, action, cli.json),
         Some(Commands::Trust { path, revoke, list }) => cmd_trust(
             &env.paths.trust_file,
-            repo_root.unwrap_or(cwd),
+            rr.unwrap_or(&cwd),
             path,
             revoke,
             list,
         ),
         Some(Commands::Bootstrap {
             host,
+            all,
+            ssh,
             bin,
             copy_config,
-        }) => run_bootstrap(&host, bin.as_deref(), copy_config, &env.user, &env.paths),
+            force,
+        }) => {
+            let opts = BootstrapOptions {
+                ssh_override: ssh,
+                bin_override: bin,
+                copy_config,
+                force,
+            };
+            if all {
+                Ok(run_bootstrap_all(&opts, &env.user, &env.paths)?)
+            } else if let Some(h) = host {
+                Ok(run_bootstrap(&h, &opts, &env.user, &env.paths)?)
+            } else {
+                Err("specify `<host>` or `--all`".into())
+            }
+        }
         Some(Commands::Skill { action }) => cmd_skill(&env, action),
         Some(Commands::For { intent }) => {
-            cmd_for(&env, repo_root, intent.as_deref(), cli.fresh, cli.json)
+            let joined = intent.join(" ");
+            let q = (!joined.trim().is_empty()).then_some(joined.as_str());
+            cmd_for(&env, rr, &cli, q)
         }
-        Some(Commands::Guide) => {
-            let facts = collect_local_facts(
-                &env.catalog,
-                &env.user,
-                &env.repo_ctx,
-                repo_root,
-                &cache,
-                &ProbeOptions {
-                    fresh: cli.fresh,
-                    ..ProbeOptions::default()
-                },
-            );
-            let local_host = facts.host.clone();
-            let results = fetch_fleet(
-                &env.user,
-                facts,
-                BTreeMap::default(),
-                &cache,
-                &FetchOptions {
-                    fresh: cli.fresh,
-                    offline: cli.offline,
-                    ..FetchOptions::default()
-                },
-            );
-            if cli.json {
-                let candidates = build_pick_candidates(&env.user, &local_host, &results);
-                let mut intent_picks = serde_json::Map::new();
-                for intent_id in env.catalog.intents.keys() {
-                    let rule = env.user.pick.get(intent_id.as_str());
-                    let req = PickRequest {
-                        intent: Some(intent_id.clone()),
-                        allow_offline: cli.offline,
-                        ..PickRequest::default()
-                    };
-                    let report = evaluate_pick(&env.catalog, rule, &req, &candidates);
-                    intent_picks.insert(
-                        intent_id.clone(),
-                        serde_json::to_value(report).map_err(|e| e.to_string())?,
-                    );
-                }
-                let payload = serde_json::json!({
-                    "hosts": results.iter().map(|r| serde_json::json!({
-                        "host": r.host,
-                        "online": r.online,
-                        "meta": env.user.hosts.get(r.host.as_str()),
-                        "facts": r.facts,
-                    })).collect::<Vec<_>>(),
-                    "tasks": intent_picks,
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
-                );
-            } else {
-                let text = render_guide(
-                    &env.catalog,
-                    &env.user,
-                    &local_host,
-                    &results,
-                    cli.offline,
-                    use_tty_style,
-                );
-                write_auto(&text)?;
-            }
-            Ok(0)
-        }
+        Some(Commands::Guide { full }) => cmd_guide(&env, rr, &cli, full, styled),
         Some(Commands::Pick {
             intent,
             need,
             tag,
+            gpu,
+            ac,
+            min_threads,
             prefer,
         }) => {
-            let facts = collect_local_facts(
-                &env.catalog,
-                &env.user,
-                &env.repo_ctx,
-                repo_root,
-                &cache,
-                &ProbeOptions {
-                    fresh: cli.fresh,
-                    ..ProbeOptions::default()
-                },
-            );
-            let local_host = facts.host.clone();
-            let results = fetch_fleet(
-                &env.user,
-                facts,
-                BTreeMap::default(),
-                &cache,
-                &FetchOptions {
-                    fresh: cli.fresh,
-                    offline: cli.offline,
-                    ..FetchOptions::default()
-                },
-            );
-            let rule = intent.as_deref().and_then(|i| env.user.pick.get(i));
-            let candidates = build_pick_candidates(&env.user, &local_host, &results);
-            let req = PickRequest {
-                intent,
-                require_tools: need,
-                require_tags: tag,
-                require_os: Vec::new(),
-                prefer_override: prefer.map(Into::into),
-                allow_offline: cli.offline,
-            };
-            let report = evaluate_pick(&env.catalog, rule, &req, &candidates);
-            let has_winner = report.winner.is_some();
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-                );
-            } else {
-                write_auto(&render_pick(&report, use_tty_style))?;
+            let joined = intent.join(" ");
+            let q = (!joined.trim().is_empty()).then_some(joined.as_str());
+            let mut req = resolve_pick_query(&env, q)?;
+            req.require_tools.extend(need);
+            req.require_tags = tag;
+            if let Some(g) = gpu.as_deref() {
+                req.require_gpu = Some(parse_gpu_filter(g)?);
             }
-            Ok(i32::from(!has_winner))
+            req.require_ac |= ac;
+            req.min_threads = min_threads;
+            req.prefer_override = prefer.as_deref().map(parse_prefer_key).transpose()?;
+            req.allow_offline = cli.offline;
+            let (local, results) = collect_fleet(&env, rr, &cli, &[]);
+            let rule = req.intent.as_deref().and_then(|i| env.user.pick.get(i));
+            let report = evaluate_pick(
+                &env.catalog,
+                rule,
+                &req,
+                &build_pick_candidates(&env.user, &local, &results),
+            );
+            emit(cli.json, &report, || render_pick(&report, styled), styled)?;
+            Ok(i32::from(report.winner.is_none()))
         }
-        Some(Commands::Ls { group }) => {
-            let facts = collect_local_facts(
-                &env.catalog,
-                &env.user,
-                &env.repo_ctx,
-                repo_root,
-                &cache,
-                &ProbeOptions {
-                    fresh: cli.fresh,
-                    ..ProbeOptions::default()
-                },
-            );
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&facts).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!(
-                    "{}",
-                    render_tree_view(&env.catalog, &env.user, &facts, group.as_deref())
-                );
-            }
+        Some(Commands::Ls { group, .. }) => {
+            let facts = probe_local(&env, rr, cli.fresh);
+            emit(
+                cli.json,
+                &facts,
+                || render_tree_view(&env.catalog, &env.user, &facts, group.as_deref()),
+                false,
+            )?;
             Ok(0)
         }
         Some(Commands::Why { tool }) => {
-            let facts = collect_local_facts(
-                &env.catalog,
-                &env.user,
-                &env.repo_ctx,
-                repo_root,
-                &cache,
-                &ProbeOptions {
-                    fresh: cli.fresh,
-                    ..ProbeOptions::default()
-                },
-            );
-            if cli.json {
-                let canon = env.catalog.resolve_tool_id(&tool);
-                let payload = serde_json::json!({
-                    "query": tool,
-                    "canonical": canon,
-                    "spec": env.catalog.tools.get(canon),
-                    "observed": facts.tools.get(canon),
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!("{}", render_why(&env.catalog, &facts, &tool));
-            }
+            let facts = probe_local(&env, rr, cli.fresh);
+            let canon = env.catalog.resolve_tool_id(&tool);
+            let payload = WhyJson {
+                query: &tool,
+                canonical: canon,
+                spec: env.catalog.tools.get(canon),
+                observed: facts.tools.get(canon),
+            };
+            emit(
+                cli.json,
+                &payload,
+                || render_why(&env.catalog, &facts, &tool),
+                false,
+            )?;
             Ok(0)
         }
         Some(Commands::Has { tools }) => {
-            let facts = collect_local_facts(
-                &env.catalog,
-                &env.user,
-                &env.repo_ctx,
-                repo_root,
-                &cache,
-                &ProbeOptions {
-                    fresh: cli.fresh,
-                    ..ProbeOptions::default()
-                },
-            );
-            let local_which = check_specific_tools(&tools, &env.catalog, &facts, repo_root);
-            let results = fetch_fleet(
-                &env.user,
-                facts,
-                local_which,
-                &cache,
-                &FetchOptions {
-                    fresh: cli.fresh,
-                    offline: cli.offline,
-                    tools: tools.clone(),
-                    ..FetchOptions::default()
-                },
-            );
+            let (_, results) = collect_fleet(&env, rr, &cli, &tools);
             if cli.json {
-                let mut out = serde_json::Map::new();
-                for raw in &tools {
-                    let canon = env.catalog.resolve_tool_id(raw);
-                    let mut per_host = serde_json::Map::new();
-                    for hr in &results {
-                        let obs = hr
-                            .which
-                            .get(raw)
-                            .or_else(|| hr.facts.as_ref().and_then(|f| f.tools.get(canon)));
-                        per_host.insert(
-                            hr.host.clone(),
-                            serde_json::to_value(obs).unwrap_or(serde_json::Value::Null),
-                        );
-                    }
-                    out.insert(raw.clone(), serde_json::Value::Object(per_host));
-                }
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!("{}", render_has(&env.catalog, &tools, &results));
-            }
-            Ok(0)
-        }
-        Some(Commands::Hosts) => {
-            let facts = collect_local_facts(
-                &env.catalog,
-                &env.user,
-                &env.repo_ctx,
-                repo_root,
-                &cache,
-                &ProbeOptions {
-                    fresh: cli.fresh,
-                    ..ProbeOptions::default()
-                },
-            );
-            let local_host = facts.host.clone();
-            let results = fetch_fleet(
-                &env.user,
-                facts,
-                BTreeMap::default(),
-                &cache,
-                &FetchOptions {
-                    fresh: cli.fresh,
-                    offline: cli.offline,
-                    ..FetchOptions::default()
-                },
-            );
-            if cli.json {
-                let map: serde_json::Map<String, serde_json::Value> = results
+                let out: IndexMap<&str, IndexMap<&str, Option<&ToolObservation>>> = tools
                     .iter()
-                    .map(|hr| {
-                        (
-                            hr.host.clone(),
-                            serde_json::json!({
-                                "online": hr.online,
-                                "received_at": hr.received_at,
-                                "facts": hr.facts,
-                                "error": hr.error,
-                            }),
-                        )
+                    .map(|raw| {
+                        let canon = env.catalog.resolve_tool_id(raw);
+                        let row = results
+                            .iter()
+                            .map(|hr| {
+                                (
+                                    hr.host.as_str(),
+                                    hr.which.get(raw).or_else(|| {
+                                        hr.facts.as_ref().and_then(|f| f.tools.get(canon))
+                                    }),
+                                )
+                            })
+                            .collect();
+                        (raw.as_str(), row)
                     })
                     .collect();
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?
-                );
+                write_json(&out)?;
             } else {
-                print!("{}", render_hosts(&env.user, &local_host, &results));
+                write_out(&render_has(&env.catalog, &tools, &results), false)?;
             }
             Ok(0)
         }
-        Some(Commands::Doctor) => cmd_doctor(&env, repo_root, cli.offline, cli.json),
-        None | Some(Commands::Refresh) => {
-            let fresh = cli.fresh || matches!(cli.command, Some(Commands::Refresh));
-            let facts = collect_local_facts(
+        Some(Commands::Hosts { full }) => {
+            let (local, results) = collect_fleet(&env, rr, &cli, &[]);
+            if cli.json {
+                let map: IndexMap<&str, HostSummaryJson<'_>> = results
+                    .iter()
+                    .map(|hr| (hr.host.as_str(), summarize_host_json(hr, &env.user, full)))
+                    .collect();
+                write_json(&map)?;
+            } else {
+                write_out(&render_hosts(&env.user, &local, &results), false)?;
+            }
+            Ok(0)
+        }
+        Some(Commands::Doctor) => cmd_doctor(&env, rr, &cli),
+        None => {
+            let facts = probe_local(&env, rr, cli.fresh);
+            let dv = (cli.view.is_none()
+                && env.user.default_view.is_none()
+                && !io::stdout().is_terminal())
+            .then_some("agent")
+            .or(cli.view.as_deref());
+            let payload = SummaryJson {
+                schema: SCHEMA_VERSION,
+                host: &facts.host,
+                meta: env.user.hosts.get(facts.host.as_str()),
+                facts: &facts,
+                warnings: &env.catalog.warnings,
+            };
+            emit(
+                cli.json,
+                &payload,
+                || {
+                    render_summary(
+                        &env.catalog,
+                        &env.user,
+                        &facts,
+                        &env.catalog.view(dv),
+                        cli.all,
+                    )
+                },
+                false,
+            )?;
+            Ok(0)
+        }
+        _ => Ok(0),
+    }
+}
+
+fn cmd_guide(env: &LoadedEnv, rr: Option<&Path>, cli: &Cli, full: bool, styled: bool) -> CliRes {
+    let (local, results) = collect_fleet(env, rr, cli, &[]);
+    if cli.json {
+        let cands = build_pick_candidates(&env.user, &local, &results);
+        write_json(&GuideJson {
+            hosts: results
+                .iter()
+                .map(|r| summarize_host_json(r, &env.user, full))
+                .collect(),
+            tasks: build_guide_tasks(&env.catalog, &env.user, &cands, cli.offline),
+        })?;
+    } else {
+        write_out(
+            &render_guide(
                 &env.catalog,
                 &env.user,
-                &env.repo_ctx,
-                repo_root,
-                &cache,
-                &ProbeOptions {
-                    fresh,
-                    ..ProbeOptions::default()
-                },
-            );
-            if cli.json {
-                let payload = serde_json::json!({
-                    "schema": SCHEMA_VERSION,
-                    "host": facts.host,
-                    "meta": env.user.hosts.get(facts.host.as_str()),
-                    "facts": facts,
-                    "warnings": env.catalog.warnings,
-                });
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
-                );
-            } else {
-                let default_view = if cli.view.is_none()
-                    && env.user.default_view.is_none()
-                    && !io::stdout().is_terminal()
-                {
-                    Some("agent")
-                } else {
-                    cli.view.as_deref()
-                };
-                let view = env.catalog.view(default_view);
-                print!(
-                    "{}",
-                    render_summary(&env.catalog, &env.user, &facts, &view, cli.all)
-                );
-            }
-            Ok(0)
-        }
-        Some(Commands::Completions { .. } | Commands::Init { .. } | Commands::Setup { .. }) => {
-            Ok(0)
-        }
-        #[cfg(feature = "schema")]
-        Some(Commands::Schema { .. }) => Ok(0),
+                &local,
+                &results,
+                cli.offline,
+                styled,
+            ),
+            styled,
+        )?;
     }
+    Ok(0)
 }
 
-fn write_auto(text: &str) -> Result<(), String> {
-    let mut out = anstream::stdout().lock();
-    out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
-    out.flush().map_err(|e| e.to_string())
-}
-
-fn cmd_skill(env: &crate::config::LoadedEnv, action: SkillCmd) -> Result<i32, String> {
-    let host = crate::probe::hw::hostname();
-    let md = generate_skill_md(&env.catalog, &env.user, &host);
-    match action {
-        SkillCmd::Print => {
-            print!("{md}");
-            Ok(0)
-        }
-        SkillCmd::Install { agent, dir, check } => {
-            if check {
-                let statuses = check_installed_skills(&md, &agent, dir.as_deref())?;
-                let mut all_fresh = true;
-                for (path, st) in statuses {
-                    let label = match st {
-                        SkillCheckState::UpToDate => "ok   ",
-                        SkillCheckState::Stale => {
-                            all_fresh = false;
-                            "stale"
-                        }
-                        SkillCheckState::Missing => {
-                            all_fresh = false;
-                            "miss "
-                        }
-                    };
-                    println!("{label} {}", path.display());
-                }
-                Ok(i32::from(!all_fresh))
-            } else {
-                let installed = install_skill(&md, &agent, dir.as_deref())?;
-                for p in installed {
-                    println!("installed -> {}", p.display());
-                }
-                Ok(0)
-            }
-        }
-    }
-}
-
-fn cmd_for(
-    env: &crate::config::LoadedEnv,
-    repo_root: Option<&Path>,
-    intent: Option<&str>,
-    fresh: bool,
-    as_json: bool,
-) -> Result<i32, String> {
-    let cache = env.paths.cache();
-    let facts = collect_local_facts(
+fn probe_local(env: &LoadedEnv, rr: Option<&Path>, fresh: bool) -> HostFacts {
+    collect_local_facts(
         &env.catalog,
         &env.user,
         &env.repo_ctx,
-        repo_root,
-        &cache,
+        rr,
+        &env.paths.cache(),
         &ProbeOptions {
             fresh,
             ..ProbeOptions::default()
         },
+    )
+}
+
+fn collect_fleet(
+    env: &LoadedEnv,
+    rr: Option<&Path>,
+    cli: &Cli,
+    tools: &[String],
+) -> (String, Vec<HostFetchResult>) {
+    let facts = probe_local(env, rr, cli.fresh);
+    let local_key = resolve_local_host_key(&env.user, &facts.host);
+    let extra_tools = rpc_extra_tools(env);
+    let local_which = if tools.is_empty() {
+        BTreeMap::new()
+    } else {
+        check_specific_tools(tools, &extra_tools, &env.catalog, &facts, rr)
+    };
+    let results = fetch_fleet(
+        &env.user,
+        facts,
+        local_which,
+        &env.paths.cache(),
+        &FetchOptions {
+            fresh: cli.fresh,
+            offline: cli.offline,
+            tools: tools.to_vec(),
+            extra_tools,
+            ..FetchOptions::default()
+        },
     );
+    (local_key, results)
+}
+
+fn rpc_extra_tools(env: &LoadedEnv) -> Vec<RpcToolSpec> {
+    env.user
+        .tools
+        .keys()
+        .filter_map(|id| env.catalog.tools.get(id.as_str()))
+        .filter(|t| !t.defined_in_builtin)
+        .map(|t| RpcToolSpec {
+            id: t.id.clone(),
+            bins: t.bins.clone(),
+            aka: t.aka.clone(),
+        })
+        .collect()
+}
+
+fn summarize_host_json<'a>(
+    hr: &'a HostFetchResult,
+    user: &'a routier_core::model::UserConfig,
+    full: bool,
+) -> HostSummaryJson<'a> {
+    let hc = user.hosts.get(hr.host.as_str());
+    HostSummaryJson {
+        host: &hr.host,
+        online: hr.online,
+        routier_version: hr.routier_version.as_deref(),
+        role: hc.and_then(|h| h.role.as_deref()).unwrap_or("dev"),
+        tags: hc.map_or(&[][..], |h| h.tags.as_slice()),
+        received_at: hr.received_at,
+        live: hr.facts.as_ref().map(|f| HostLiveJson {
+            threads: f.hw.threads,
+            mem_gib: f.hw.mem_gib,
+            free_gib: f.live.free_gib,
+            load_1m: f.live.load_1m,
+            power: f.live.power.display_short(),
+            gpus: &f.hw.gpus,
+            probes: &f.probes,
+        }),
+        error: hr.error.as_deref(),
+        config_warning: hr.config_warning.as_deref(),
+        facts: full.then_some(hr.facts.as_ref()).flatten(),
+    }
+}
+
+fn resolve_pick_query(env: &LoadedEnv, query: Option<&str>) -> CliRes<PickRequest> {
+    let mut req = PickRequest::default();
+    let Some(raw) = query.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(req);
+    };
+    let lower = raw.to_ascii_lowercase();
+    if env.user.pick.contains_key(lower.as_str()) {
+        req.intent = Some(lower);
+        return Ok(req);
+    }
+    let canon = env.catalog.resolve_tool_id(&lower);
+    if env.catalog.tools.contains_key(canon) {
+        req.intent = Some(canon.to_owned());
+        req.require_tools.push(canon.to_owned());
+        return Ok(req);
+    }
+    let toks: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+        .collect();
+    if toks.iter().any(|t| matches!(*t, "gpu" | "dgpu")) {
+        let discrete = toks
+            .iter()
+            .any(|t| matches!(*t, "discrete" | "dgpu" | "dedicated"));
+        req.intent = Some(raw.to_owned());
+        req.require_gpu = Some(if discrete {
+            GpuFilter::Discrete
+        } else {
+            GpuFilter::Any
+        });
+        return Ok(req);
+    }
+    let has_tag = |tok: &str| {
+        env.user
+            .hosts
+            .values()
+            .any(|h| h.tags.iter().any(|t| t.eq_ignore_ascii_case(tok)))
+    };
+    if toks.len() > 1 || has_tag(&lower) {
+        for tok in toks.into_iter().filter(|t| t.len() >= 2) {
+            let ct = env.catalog.resolve_tool_id(tok);
+            if env.catalog.tools.contains_key(ct) && !req.require_tools.iter().any(|t| t == ct) {
+                req.require_tools.push(ct.to_owned());
+            } else if has_tag(tok) && !req.require_tags.iter().any(|t| t == tok) {
+                req.require_tags.push(tok.to_owned());
+            }
+        }
+        if !req.require_tools.is_empty() || !req.require_tags.is_empty() {
+            req.intent = Some(raw.to_owned());
+            return Ok(req);
+        }
+    }
+    if let Ok(intent) = resolve_intent(&env.catalog, raw) {
+        req.intent = Some(intent.id.clone());
+        req.require_any_tools = intent.picks.keys().cloned().collect();
+        return Ok(req);
+    }
+    let mut valid: Vec<&str> = env.catalog.intents.keys().map(String::as_str).collect();
+    valid.sort_unstable();
+    Err(format!(
+        "unknown pick target '{raw}' (valid intents: {}; or pass `--need <tool>`)",
+        valid.join(", ")
+    )
+    .into())
+}
+
+fn parse_gpu_filter(raw: &str) -> CliRes<GpuFilter> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "any" => Ok(GpuFilter::Any),
+        "discrete" | "dgpu" | "dedicated" => Ok(GpuFilter::Discrete),
+        other => Err(format!("unknown --gpu '{other}' (expected: any, discrete)").into()),
+    }
+}
+
+fn parse_prefer_key(raw: &str) -> CliRes<PickSortKey> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "tags" | "prefer-tags" => Ok(PickSortKey::PreferTags),
+        "ac" | "ac-power" => Ok(PickSortKey::AcPower),
+        "ram" | "free-ram" | "available-memory-desc" => Ok(PickSortKey::AvailableMemoryDesc),
+        "load" | "low-load" => Ok(PickSortKey::LowLoad),
+        "threads" | "threads-desc" => Ok(PickSortKey::ThreadsDesc),
+        "host" | "host-id" => Ok(PickSortKey::HostId),
+        other => Err(format!(
+            "unknown --prefer '{other}' (expected: tags, ac, ram, load, threads)"
+        )
+        .into()),
+    }
+}
+
+fn emit<T: Serialize>(
+    json: bool,
+    val: &T,
+    text: impl FnOnce() -> String,
+    styled: bool,
+) -> CliRes<()> {
+    if json {
+        write_json(val)
+    } else {
+        write_out(&text(), styled)
+    }
+}
+
+fn write_out(text: &str, styled: bool) -> CliRes<()> {
+    let res = if styled {
+        let mut out = anstream::stdout().lock();
+        out.write_all(text.as_bytes()).and_then(|()| out.flush())
+    } else {
+        io::stdout().lock().write_all(text.as_bytes())
+    };
+    match res {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn write_json<T: Serialize>(value: &T) -> CliRes<()> {
+    let mut txt = serde_json::to_string(value)?;
+    txt.push('\n');
+    write_out(&txt, false)
+}
+
+fn cmd_skill(env: &LoadedEnv, action: SkillCmd) -> CliRes {
+    let md = generate_skill_md(&env.catalog, &env.user, &crate::probe::hw::hostname());
+    match action {
+        SkillCmd::Print => {
+            write_out(&md, false)?;
+            Ok(0)
+        }
+        SkillCmd::Check { agent, dir }
+        | SkillCmd::Install {
+            agent,
+            dir,
+            check: true,
+            ..
+        } => Ok(i32::from(!print_skill_check(&md, &agent, dir.as_deref())?)),
+        SkillCmd::Install {
+            agent,
+            dir,
+            check: false,
+            ..
+        } => {
+            for p in install_skill(&md, &agent, dir.as_deref())? {
+                write_out(&format!("installed -> {}\n", p.display()), false)?;
+            }
+            Ok(0)
+        }
+    }
+}
+
+fn cmd_for(env: &LoadedEnv, rr: Option<&Path>, cli: &Cli, intent: Option<&str>) -> CliRes {
+    let facts = probe_local(env, rr, cli.fresh);
     let q = intent.unwrap_or("list");
     if q.eq_ignore_ascii_case("list") {
-        if as_json {
-            let map: indexmap::IndexMap<&str, &str> = env
+        if cli.json {
+            let map: IndexMap<&str, &str> = env
                 .catalog
                 .intents
                 .iter()
                 .map(|(k, v)| (k.as_str(), v.title.as_str()))
                 .collect();
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?
-            );
+            write_json(&map)?;
         } else {
+            let mut buf = String::new();
             for (k, v) in &env.catalog.intents {
-                println!("{k:<12} {}", v.title);
+                let _ = writeln!(buf, "{k:<12} {}", v.title);
             }
+            write_out(&buf, false)?;
         }
         return Ok(0);
     }
-    let resolved = resolve_intent(&env.catalog, q).map_err(|e| e.to_string())?;
-    let peers = load_cached_peers(&env.user, &facts.host, &cache);
+    let resolved = resolve_intent(&env.catalog, q)?;
+    let peers = load_cached_peers(
+        &env.user,
+        &resolve_local_host_key(&env.user, &facts.host),
+        &env.paths.cache(),
+    );
     let eval = evaluate_intent(resolved, &facts, &env.repo_ctx, &peers);
-    if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&eval).map_err(|e| e.to_string())?
-        );
-    } else {
-        print!("{}", render_intent(&eval));
-    }
+    emit(cli.json, &eval, || render_intent(&eval), false)?;
     Ok(0)
 }
 
-fn cmd_doctor(
-    env: &crate::config::LoadedEnv,
-    repo_root: Option<&Path>,
-    offline: bool,
-    as_json: bool,
-) -> Result<i32, String> {
-    let cache = env.paths.cache();
-    let mut sysctls = Vec::new();
-    let mut env_vars = Vec::new();
-    for rule in env.user.doctor.values() {
+fn cmd_doctor(env: &LoadedEnv, rr: Option<&Path>, cli: &Cli) -> CliRes {
+    let (mut sysctls, mut env_vars, mut rules) = (Vec::new(), Vec::new(), env.user.doctor.clone());
+    for rule in rules.values_mut() {
         if let Some(k) = rule.fact.strip_prefix("sysctl.") {
             sysctls.push(k.to_owned());
         } else if let Some(k) = rule.fact.strip_prefix("env.") {
             env_vars.push(k.to_owned());
+            if let DoctorAssert::Eq { value } = &mut rule.assert {
+                *value = hash_env_value(value.trim());
+            }
         }
     }
     let facts = collect_local_facts(
         &env.catalog,
         &env.user,
         &env.repo_ctx,
-        repo_root,
-        &cache,
+        rr,
+        &env.paths.cache(),
         &ProbeOptions {
             fresh: true,
+            extra_tools: Vec::new(),
             extra_sysctls: sysctls.clone(),
             extra_env_vars: env_vars.clone(),
         },
@@ -726,16 +809,17 @@ fn cmd_doctor(
         &env.user,
         facts,
         BTreeMap::default(),
-        &cache,
+        &env.paths.cache(),
         &FetchOptions {
             fresh: true,
-            offline,
+            offline: cli.offline,
+            extra_tools: rpc_extra_tools(env),
             sysctls,
             env_vars,
             ..FetchOptions::default()
         },
     );
-    let snapshots: Vec<HostDoctorSnapshot> = fetched
+    let snaps: Vec<HostDoctorSnapshot> = fetched
         .into_iter()
         .map(|hr| HostDoctorSnapshot {
             config: env
@@ -749,96 +833,69 @@ fn cmd_doctor(
             facts: hr.facts,
         })
         .collect();
-    let report = evaluate_doctor(&env.user.doctor, &snapshots, &env.repo_ctx);
-    if as_json {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-        );
-    } else {
-        print!("{}", render_doctor(&report));
-    }
+    let report = evaluate_doctor(&rules, &snaps, &env.repo_ctx);
+    emit(cli.json, &report, || render_doctor(&report), false)?;
     Ok(i32::from(!report.ok))
 }
 
-fn cmd_rpc(env: &crate::config::LoadedEnv, repo_root: Option<&Path>) -> Result<i32, String> {
-    let stdin = io::stdin();
+fn cmd_rpc(cwd: &Path, rr: Option<&Path>) -> CliRes {
+    let env = load_environment_lenient(cwd)?;
     let mut line = String::new();
-    let mut handle = stdin.lock();
-    let bytes = handle
-        .read_line(&mut line)
-        .map_err(|e| format!("failed reading rpc stdin: {e}"))?;
+    let bytes = io::stdin().lock().read_line(&mut line)?;
     if bytes == 0 || bytes > MAX_RPC_REQUEST_BYTES {
-        return Err("invalid or oversized rpc request".to_owned());
+        return Err("invalid or oversized rpc request".into());
     }
-
-    let req: RpcRequest =
-        serde_json::from_str(line.trim()).map_err(|e| format!("invalid rpc json: {e}"))?;
-
-    if req.protocol != PROTOCOL_VERSION {
-        let resp = RpcResponse {
-            protocol: PROTOCOL_VERSION,
-            id: req.id,
-            routier_version: env!("CARGO_PKG_VERSION").to_owned(),
-            ok: false,
-            error: Some(format!("unsupported protocol {}", req.protocol)),
-            facts: None,
-            which: BTreeMap::default(),
-        };
-        println!("{}", encode_response(&resp).map_err(|e| e.to_string())?);
-        return Ok(0);
-    }
-
-    let facts = collect_local_facts(
-        &env.catalog,
-        &env.user,
-        &env.repo_ctx,
-        repo_root,
-        &env.paths.cache(),
-        &ProbeOptions {
-            fresh: req.fresh,
-            extra_sysctls: req.sysctls,
-            extra_env_vars: req.env_vars,
-        },
-    );
-
-    let which = match req.op {
-        RpcOp::Has => check_specific_tools(&req.tools, &env.catalog, &facts, repo_root),
-        RpcOp::Facts => BTreeMap::default(),
-    };
-
-    let resp = RpcResponse {
+    let req: RpcRequest = serde_json::from_str(line.trim())?;
+    let mut resp = RpcResponse {
         protocol: PROTOCOL_VERSION,
         id: req.id,
         routier_version: env!("CARGO_PKG_VERSION").to_owned(),
-        ok: true,
-        error: None,
-        facts: Some(facts),
-        which,
+        ok: req.protocol == PROTOCOL_VERSION,
+        error: (req.protocol != PROTOCOL_VERSION)
+            .then(|| format!("unsupported protocol {}", req.protocol)),
+        config_warning: env.config_warning,
+        facts: None,
+        which: BTreeMap::default(),
     };
-
-    let frame = encode_response(&resp).map_err(|e| e.to_string())?;
-    let mut out = io::stdout().lock();
-    writeln!(out, "{frame}").map_err(|e| e.to_string())?;
-    let _ = out.flush();
+    if resp.ok {
+        let facts = collect_local_facts(
+            &env.catalog,
+            &env.user,
+            &env.repo_ctx,
+            rr,
+            &env.paths.cache(),
+            &ProbeOptions {
+                fresh: req.fresh,
+                extra_tools: req.extra_tools.clone(),
+                extra_sysctls: req.sysctls,
+                extra_env_vars: req.env_vars,
+            },
+        );
+        if req.op == RpcOp::Has {
+            resp.which =
+                check_specific_tools(&req.tools, &req.extra_tools, &env.catalog, &facts, rr);
+        }
+        resp.facts = Some(facts);
+    }
+    write_out(&format!("{}\n", encode_response(&resp)?), false)?;
     Ok(0)
 }
 
-fn cmd_pack(env: &crate::config::LoadedEnv, action: PackCmd, as_json: bool) -> Result<i32, String> {
+fn cmd_pack(env: &LoadedEnv, action: PackCmd, as_json: bool) -> CliRes {
     match action {
         PackCmd::List => {
             if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&env.catalog.packs).map_err(|e| e.to_string())?
-                );
+                write_json(&env.catalog.packs)?;
             } else {
+                let mut buf = String::new();
                 for p in &env.catalog.packs {
-                    println!(
+                    let _ = writeln!(
+                        buf,
                         "{:<18} {:<8} ({:?})  {}",
                         p.id, p.version, p.trust, p.description
                     );
                 }
+                write_out(&buf, false)?;
             }
             Ok(0)
         }
@@ -856,28 +913,19 @@ fn cmd_pack(env: &crate::config::LoadedEnv, action: PackCmd, as_json: bool) -> R
                     .or_else(|_| std::env::var("USERNAME"))
                     .ok(),
             };
-
             let packs: Vec<PackFile> = if let Some(p) = path {
-                let raw = fs::read_to_string(&p)
-                    .map_err(|e| format!("failed to read {}: {e}", p.display()))?;
-                let parsed: PackFile = toml::from_str(&raw)
-                    .map_err(|e| format!("TOML error in {}:\n{e}", p.display()))?;
-                vec![parsed]
+                vec![toml::from_str(&fs::read_to_string(&p)?)?]
             } else {
                 all_builtin_packs()?
             };
-
             let reports: Vec<_> = packs.iter().map(|p| validate_pack(p, &leak_ctx)).collect();
             let all_ok = reports.iter().all(|r| r.ok);
-
-            if as_json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&reports).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!("{}", render_pack_validation(&reports));
-            }
+            emit(
+                as_json,
+                &reports,
+                || render_pack_validation(&reports),
+                false,
+            )?;
             Ok(i32::from(!all_ok))
         }
     }
@@ -889,86 +937,76 @@ fn cmd_trust(
     path: Option<PathBuf>,
     revoke: bool,
     list: bool,
-) -> Result<i32, String> {
+) -> CliRes {
     let mut store = TrustStore::load(trust_file);
     if list {
         if store.files.is_empty() {
-            println!("no trusted repo configs");
+            write_out("no trusted repo configs\n", false)?;
         } else {
             for (k, v) in &store.files {
-                println!("{v:.12}  {k}");
+                write_out(&format!("{v:.12}  {k}\n"), false)?;
             }
         }
         return Ok(0);
     }
-
     let target = path.unwrap_or_else(|| repo_root.join(".routier.toml"));
     if revoke {
-        let removed = store.revoke_file(&target);
-        store.save(trust_file).map_err(|e| e.to_string())?;
-        if removed {
-            println!("revoked trust -> {}", target.display());
+        let msg = if store.revoke_file(&target) {
+            "revoked trust ->"
         } else {
-            println!("not trusted: {}", target.display());
-        }
+            "not trusted:"
+        };
+        store.save(trust_file)?;
+        write_out(&format!("{msg} {}\n", target.display()), false)?;
         return Ok(0);
     }
-
-    let bytes = fs::read(&target).map_err(|e| format!("cannot read {}: {e}", target.display()))?;
-    let raw = String::from_utf8_lossy(&bytes);
-    let _: routier_core::model::RepoConfig =
-        toml::from_str(&raw).map_err(|e| format!("invalid .routier.toml:\n{e}"))?;
+    let bytes = fs::read(&target)?;
+    let rcfg: routier_core::model::RepoConfig = toml::from_str(&String::from_utf8_lossy(&bytes))?;
     let (key, digest) = store.trust_file(&target, &bytes);
-    store.save(trust_file).map_err(|e| e.to_string())?;
-    println!("trusted {key} (sha256:{})", &digest[..12]);
-    Ok(0)
-}
-
-fn cmd_init(force: bool) -> Result<i32, String> {
-    let paths = crate::config::AppPaths::discover().map_err(|e| e.to_string())?;
-    if paths.config_file.exists() && !force {
-        return Err(format!(
-            "{} already exists (pass --force to overwrite)",
-            paths.config_file.display()
-        ));
-    }
-    if let Some(parent) = paths.config_file.parent() {
-        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-    }
-    let host = crate::probe::hw::hostname();
-    let template = render_starter_config(&host, &[]);
-    fs::write(&paths.config_file, template).map_err(|e| e.to_string())?;
-    println!("created {}", paths.config_file.display());
+    store.save(trust_file)?;
+    write_out(
+        &format!(
+            "trusted {key} (sha256:{}, {} tools, {} intents)\n",
+            &digest[..12],
+            rcfg.tools.len(),
+            rcfg.intents.len()
+        ),
+        false,
+    )?;
     Ok(0)
 }
 
 #[cfg(feature = "schema")]
-fn cmd_schema(write_dir: Option<&Path>) -> Result<i32, String> {
+fn cmd_schema(target: Option<&str>, write_dir: Option<&Path>) -> CliRes {
     use routier_core::model::{PackFile, RepoConfig, UserConfig};
     use routier_core::wire::{RpcRequest, RpcResponse};
 
     let schemas = [
-        ("pack.schema.json", schemars::schema_for!(PackFile)),
-        ("config.schema.json", schemars::schema_for!(UserConfig)),
-        ("repo.schema.json", schemars::schema_for!(RepoConfig)),
-        ("rpc-request.schema.json", schemars::schema_for!(RpcRequest)),
-        (
-            "rpc-response.schema.json",
-            schemars::schema_for!(RpcResponse),
-        ),
+        ("config", schemars::schema_for!(UserConfig)),
+        ("pack", schemars::schema_for!(PackFile)),
+        ("repo", schemars::schema_for!(RepoConfig)),
+        ("rpc-request", schemars::schema_for!(RpcRequest)),
+        ("rpc-response", schemars::schema_for!(RpcResponse)),
     ];
-
     if let Some(dir) = write_dir {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        for (name, schema) in schemas {
-            let mut txt = serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?;
-            txt.push('\n');
-            fs::write(dir.join(name), txt).map_err(|e| e.to_string())?;
+        fs::create_dir_all(dir)?;
+        for (k, s) in schemas {
+            fs::write(
+                dir.join(format!("{k}.schema.json")),
+                format!("{}\n", serde_json::to_string_pretty(&s)?),
+            )?;
         }
-        println!("wrote JSON schemas into {}", dir.display());
+        write_out(
+            &format!("wrote JSON schemas into {}\n", dir.display()),
+            false,
+        )?;
     } else {
-        let txt = serde_json::to_string_pretty(&schemas[0].1).map_err(|e| e.to_string())?;
-        println!("{txt}");
+        let want = target.unwrap_or("config").to_ascii_lowercase();
+        let (_, s) = schemas
+            .into_iter()
+            .find(|(k, _)| *k == want)
+            .ok_or_else(|| format!("unknown schema '{want}' (expected: config, pack, repo, rpc-request, rpc-response)"))?;
+        write_out(&format!("{}\n", serde_json::to_string_pretty(&s)?), false)?;
     }
     Ok(0)
 }

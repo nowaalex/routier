@@ -8,6 +8,7 @@ use thiserror::Error;
 use routier_core::facts::RepoContext;
 use routier_core::merge::{CompiledCatalog, LayerTrust, PackLayer, compile_catalog};
 use routier_core::model::{PackFile, RepoConfig, UserConfig};
+use routier_core::validate::{LeakScanContext, ValidationSeverity, validate_pack};
 
 use crate::builtins::{DEFAULT_PACK_IDS, load_builtin_pack};
 use crate::cache::CachePaths;
@@ -17,20 +18,18 @@ use crate::trust::TrustStore;
 pub enum ConfigError {
     #[error("could not determine base directories: {0}")]
     BaseDirs(String),
-
     #[error("failed to read {path}: {source}")]
     Io {
         path: PathBuf,
         #[source]
         source: std::io::Error,
     },
-
     #[error("failed to parse TOML in {path}:\n{message}")]
     Toml { path: PathBuf, message: String },
-
     #[error("unknown pack '{id}' (not a built-in pack and not an existing local TOML path)")]
     UnknownPack { id: String },
-
+    #[error("unsafe community pack {path}: {message}")]
+    UnsafePack { path: PathBuf, message: String },
     #[error("{0}")]
     BuiltinPack(String),
 }
@@ -45,35 +44,29 @@ pub struct AppPaths {
 }
 
 impl AppPaths {
-    /// Discover XDG-style directories on Unix/macOS and native `AppData` on Windows.
     pub fn discover() -> Result<Self, ConfigError> {
-        // Explicit override for tests & sandboxes
         if let Ok(base) = std::env::var("ROUTIER_HOME")
             && !base.trim().is_empty()
         {
             let root = PathBuf::from(base);
             return Ok(Self {
+                config_file: root.join("config/config.toml"),
                 config_dir: root.join("config"),
-                config_file: root.join("config").join("config.toml"),
                 cache_dir: root.join("cache"),
-                trust_file: root.join("state").join("trust.json"),
+                trust_file: root.join("state/trust.json"),
             });
         }
-
-        let strategy =
+        let s =
             etcetera::choose_base_strategy().map_err(|e| ConfigError::BaseDirs(e.to_string()))?;
-
-        let config_dir = strategy.config_dir().join("routier");
-        let cache_dir = strategy.cache_dir().join("routier");
-        let state_dir = strategy
+        let config_dir = s.config_dir().join("routier");
+        let state_dir = s
             .state_dir()
-            .unwrap_or_else(|| strategy.data_dir())
+            .unwrap_or_else(|| s.data_dir())
             .join("routier");
-
         Ok(Self {
             config_file: config_dir.join("config.toml"),
             config_dir,
-            cache_dir,
+            cache_dir: s.cache_dir().join("routier"),
             trust_file: state_dir.join("trust.json"),
         })
     }
@@ -90,95 +83,124 @@ pub struct LoadedEnv {
     pub user: UserConfig,
     pub catalog: CompiledCatalog,
     pub repo_ctx: RepoContext,
-    pub repo_config_path: Option<PathBuf>,
-    pub repo_trusted: bool,
+    pub config_warning: Option<String>,
+    pub untrusted_repo_notice: Option<String>,
 }
 
-/// Load user config, resolve active packs (built-in + local paths), check
-/// optional repo-local `.routier.toml` trust, and compile the catalog.
 pub fn load_environment(cwd: &Path) -> Result<LoadedEnv, ConfigError> {
+    load_environment_inner(cwd, false)
+}
+
+pub fn load_environment_lenient(cwd: &Path) -> Result<LoadedEnv, ConfigError> {
+    load_environment_inner(cwd, true)
+}
+
+fn read_str(path: &Path) -> Result<String, ConfigError> {
+    fs::read_to_string(path).map_err(|source| ConfigError::Io {
+        path: path.to_path_buf(),
+        source,
+    })
+}
+
+fn load_environment_inner(cwd: &Path, lenient: bool) -> Result<LoadedEnv, ConfigError> {
     let paths = AppPaths::discover()?;
+    let mut config_warning = None;
 
     let user = if paths.config_file.is_file() {
-        let raw = fs::read_to_string(&paths.config_file).map_err(|source| ConfigError::Io {
-            path: paths.config_file.clone(),
-            source,
-        })?;
-        let cfg: UserConfig = toml::from_str(&raw).map_err(|e| ConfigError::Toml {
-            path: paths.config_file.clone(),
-            message: e.to_string(),
-        })?;
-        cfg
+        match toml::from_str::<UserConfig>(&read_str(&paths.config_file)?) {
+            Ok(cfg) => cfg,
+            Err(e) if lenient => {
+                config_warning = Some(format!(
+                    "remote config parse error (using defaults): {}",
+                    e.message()
+                ));
+                UserConfig::default()
+            }
+            Err(e) => {
+                return Err(ConfigError::Toml {
+                    path: paths.config_file,
+                    message: format!("{e}\nhint: run `routier config example` for valid syntax"),
+                });
+            }
+        }
     } else {
         UserConfig::default()
     };
 
-    // Resolve ordered pack list
     let pack_refs: Vec<String> = user
         .packs
         .clone()
         .unwrap_or_else(|| DEFAULT_PACK_IDS.iter().map(|s| (*s).to_owned()).collect());
-
     let mut owned_packs: Vec<(String, LayerTrust, PackFile)> = Vec::new();
     for pref in &pack_refs {
         if let Some(res) = load_builtin_pack(pref) {
-            let builtin = res.map_err(ConfigError::BuiltinPack)?;
-            owned_packs.push((pref.clone(), LayerTrust::BuiltIn, builtin));
+            owned_packs.push((
+                pref.clone(),
+                LayerTrust::BuiltIn,
+                res.map_err(ConfigError::BuiltinPack)?,
+            ));
             continue;
         }
-        // Local path pack (relative to config_dir or absolute)
-        let candidate = expand_tilde(pref, &paths.config_dir);
-        if candidate.is_file() {
-            let raw = fs::read_to_string(&candidate).map_err(|source| ConfigError::Io {
-                path: candidate.clone(),
-                source,
-            })?;
-            let pack: PackFile = toml::from_str(&raw).map_err(|e| ConfigError::Toml {
-                path: candidate.clone(),
-                message: e.to_string(),
-            })?;
+        let cand = expand_tilde(pref, &paths.config_dir);
+        if cand.is_file() {
+            let pack: PackFile =
+                toml::from_str(&read_str(&cand)?).map_err(|e| ConfigError::Toml {
+                    path: cand.clone(),
+                    message: e.to_string(),
+                })?;
+            let report = validate_pack(&pack, &LeakScanContext::default());
+            if let Some(bad) = report.issues.iter().find(|i| {
+                i.severity == ValidationSeverity::Error
+                    && i.message.contains("disallowed control/bidi")
+            }) {
+                return Err(ConfigError::UnsafePack {
+                    path: cand,
+                    message: format!("{}: {}", bad.path, bad.message),
+                });
+            }
             owned_packs.push((
                 pack.pack.id.as_str().to_owned(),
                 LayerTrust::CommunityPack,
                 pack,
             ));
+        } else if lenient {
+            config_warning = Some(format!("remote missing pack '{pref}' (skipped)"));
         } else {
             return Err(ConfigError::UnknownPack { id: pref.clone() });
         }
     }
 
-    // Check repo-local `.routier.toml` (searching cwd upwards up to git root)
     let repo_root = find_repo_root(cwd);
     let repo_ctx = repo_root
         .as_deref()
         .map(collect_repo_context)
         .unwrap_or_default();
-    let repo_file = repo_root.as_ref().map(|r| r.join(".routier.toml"));
-    let mut repo_trusted = false;
-    let mut repo_loaded: Option<(String, LayerTrust, RepoConfig)> = None;
-    let mut repo_config_path = None;
-
-    if let Some(repo_file) = repo_file
-        && repo_file.is_file()
+    let (mut repo_loaded, mut untrusted_repo_notice) = (None, None);
+    if let Some(rf) = repo_root
+        .as_ref()
+        .map(|r| r.join(".routier.toml"))
+        .filter(|p| p.is_file())
+        && let Ok(bytes) = fs::read(&rf)
     {
-        let bytes = fs::read(&repo_file).map_err(|source| ConfigError::Io {
-            path: repo_file.clone(),
-            source,
-        })?;
-        let raw = String::from_utf8_lossy(&bytes);
-        let rcfg: RepoConfig = toml::from_str(&raw).map_err(|e| ConfigError::Toml {
-            path: repo_file.clone(),
-            message: e.to_string(),
-        })?;
-        let trust_store = TrustStore::load(&paths.trust_file);
-        repo_trusted = trust_store.is_trusted(&repo_file, &bytes);
-        let trust = if repo_trusted {
-            LayerTrust::RepoTrusted
+        if TrustStore::load(&paths.trust_file).is_trusted(&rf, &bytes) {
+            let rcfg: RepoConfig =
+                toml::from_str(&String::from_utf8_lossy(&bytes)).map_err(|e| {
+                    ConfigError::Toml {
+                        path: rf.clone(),
+                        message: e.to_string(),
+                    }
+                })?;
+            repo_loaded = Some((
+                format!("repo:{}", rf.display()),
+                LayerTrust::RepoTrusted,
+                rcfg,
+            ));
         } else {
-            LayerTrust::RepoUntrusted
-        };
-        repo_config_path = Some(repo_file.clone());
-        repo_loaded = Some((format!("repo:{}", repo_file.display()), trust, rcfg));
+            untrusted_repo_notice = Some(format!(
+                "ignoring untrusted {} (review and run `routier trust` to enable)",
+                rf.display()
+            ));
+        }
     }
 
     let layers: Vec<PackLayer<'_>> = owned_packs
@@ -189,20 +211,15 @@ pub fn load_environment(cwd: &Path) -> Result<LoadedEnv, ConfigError> {
             pack,
         })
         .collect();
-
-    let repo_ref = repo_loaded
-        .as_ref()
-        .map(|(src, trust, cfg)| (src.as_str(), *trust, cfg));
-
+    let repo_ref = repo_loaded.as_ref().map(|(s, t, c)| (s.as_str(), *t, c));
     let catalog = compile_catalog(&layers, &user, repo_ref);
-
     Ok(LoadedEnv {
         paths,
         user,
         catalog,
         repo_ctx,
-        repo_config_path,
-        repo_trusted,
+        config_warning,
+        untrusted_repo_notice,
     })
 }
 
@@ -224,8 +241,6 @@ pub fn home_dir() -> Option<PathBuf> {
     etcetera::home_dir().ok()
 }
 
-/// Walk up from `cwd` looking for `.git` or `.routier.toml` (bounded at 16 levels).
-/// Returns `None` if not inside a repository (never treats `$HOME` itself as a repo).
 pub fn find_repo_root(cwd: &Path) -> Option<PathBuf> {
     let home = home_dir().and_then(|h| fs::canonicalize(h).ok());
     let mut cur = cwd.to_path_buf();
@@ -243,12 +258,11 @@ pub fn find_repo_root(cwd: &Path) -> Option<PathBuf> {
     None
 }
 
-/// Collect a bounded set of top-level marker filenames present in `repo_root`.
 pub fn collect_repo_context(repo_root: &Path) -> RepoContext {
     let mut existing_files = BTreeSet::new();
     if let Ok(entries) = fs::read_dir(repo_root) {
-        for entry in entries.flatten().take(256) {
-            if let Some(name) = entry.file_name().to_str() {
+        for e in entries.flatten().take(256) {
+            if let Some(name) = e.file_name().to_str() {
                 existing_files.insert(name.to_owned());
             }
         }

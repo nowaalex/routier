@@ -5,9 +5,13 @@ pub mod metadata;
 pub mod path_index;
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
+
+use sha2::{Digest, Sha256};
 
 use routier_core::builtin_probes::{BuiltinProbeRecipe, ProbeParseOutcome, lookup_builtin_probe};
 use routier_core::facts::{
@@ -15,6 +19,7 @@ use routier_core::facts::{
 };
 use routier_core::merge::{CompiledCatalog, ResolvedTool, ResolvedToolProbe};
 use routier_core::model::UserConfig;
+use routier_core::wire::RpcToolSpec;
 
 use crate::cache::{
     CACHE_FORMAT_VERSION, CachePaths, CachedVersionEntry, VersionCache, now_unix,
@@ -46,23 +51,58 @@ const DEFAULT_NOISE_BINS: &[&str] = &[
     "analyze-remarks",
 ];
 
+/// Deterministic one-way digest of an environment variable value so secrets are
+/// never stored raw in caches, RPC responses, or JSON reports.
+pub fn hash_env_value(val: &str) -> String {
+    let digest = Sha256::digest(val.as_bytes());
+    let mut out = String::from("sha256:");
+    for b in &digest[..8] {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
 /// Options controlling local probing.
 #[derive(Debug, Clone, Default)]
 pub struct ProbeOptions {
     pub fresh: bool,
+    pub extra_tools: Vec<RpcToolSpec>,
     pub extra_sysctls: Vec<String>,
     pub extra_env_vars: Vec<String>,
 }
 
-/// Version probe strategy for a single tool queued for subprocess execution.
 enum SubprocProbe {
     Builtin(&'static BuiltinProbeRecipe),
-    /// Trusted user-config `probe = "cmd:--version"` (never accepted from community packs).
     UserCmd(Vec<String>),
 }
 
-/// Collect full local `HostFacts` cleanly, prioritizing zero-spawn metadata reads
-/// and cached versions before bounded parallel subprocess fallback.
+impl SubprocProbe {
+    fn sig(&self) -> String {
+        match self {
+            Self::Builtin(r) => format!("b:{}", r.args.join("\x1f")),
+            Self::UserCmd(a) => format!("u:{}", a.join("\x1f")),
+        }
+    }
+}
+
+fn obs_from_bin(
+    found: &DiscoveredBin,
+    status: ToolStatus,
+    version: Option<String>,
+    version_source: VersionSource,
+) -> ToolObservation {
+    ToolObservation {
+        status,
+        version,
+        version_source,
+        bin_name: Some(found.bin_name.clone()),
+        path: Some(found.path.to_string_lossy().into_owned()),
+        resolved_path: Some(found.resolved_path.to_string_lossy().into_owned()),
+        is_shim: found.is_shim,
+    }
+}
+
+/// Collect full local `HostFacts`, prioritizing zero-spawn metadata & cache reads.
 pub fn collect_local_facts(
     catalog: &CompiledCatalog,
     user: &UserConfig,
@@ -75,16 +115,14 @@ pub fn collect_local_facts(
     let mid = machine_id(&host);
     let wsl = is_wsl();
     let env_tags = detect_env_tags(wsl);
-    let (hw_facts, live_facts) = collect_hw_and_live(cache, &mid, opts.fresh);
+    let (hw, live) = collect_hw_and_live(cache, &mid, opts.fresh);
 
-    let fallback_dir = PathBuf::from(".");
-    let extra_base = repo_root.unwrap_or(&fallback_dir);
+    let extra_base = repo_root.unwrap_or_else(|| Path::new("."));
     let extra_dirs: Vec<PathBuf> = user
         .extra_bin_dirs
         .iter()
         .map(|d| expand_tilde(d, extra_base))
         .collect();
-
     let path_index = PathIndex::build(repo_root, &extra_dirs, wsl);
     let metadata = MetadataVersions::load();
 
@@ -98,11 +136,7 @@ pub fn collect_local_facts(
     };
 
     let now = now_unix();
-    let mut tools = BTreeMap::new();
-    let mut pending_subproc: Vec<(&ResolvedTool, DiscoveredBin, SubprocProbe)> = Vec::new();
-    let mut seen_bin_names: HashSet<String> = HashSet::new();
-
-    // Base facts shell for OS/arch predicates during probing
+    let (mut tools, mut pending, mut seen_bins) = (BTreeMap::new(), Vec::new(), HashSet::new());
     let base_facts = HostFacts {
         host: host.clone(),
         machine_id: mid.clone(),
@@ -111,162 +145,131 @@ pub fn collect_local_facts(
         wsl,
         env_tags: env_tags.clone(),
         collected_at: now,
-        hw: hw_facts.clone(),
-        live: live_facts.clone(),
+        hw: hw.clone(),
+        live: live.clone(),
         ..HostFacts::default()
     };
 
     for (tool_id, tool) in &catalog.tools {
-        if let Some(when) = &tool.when
-            && !matches_when(when, &base_facts, repo)
+        if tool
+            .when
+            .as_ref()
+            .is_some_and(|w| !matches_when(w, &base_facts, repo))
         {
             continue;
         }
         let Some(found) = locate_tool(tool, &path_index) else {
             continue;
         };
+        seen_bins.insert(found.bin_name.clone());
+        seen_bins.extend(tool.bins.iter().cloned());
 
-        seen_bin_names.insert(found.bin_name.clone());
-        for b in &tool.bins {
-            seen_bin_names.insert(b.clone());
-        }
-
-        let resolved_str = found.resolved_path.to_string_lossy().into_owned();
-        let path_str = found.path.to_string_lossy().into_owned();
-
-        let probe_strategy = tool.probe.as_ref().map(|p| match p {
+        let strategy = tool.probe.as_ref().map(|p| match p {
             ResolvedToolProbe::Builtin { id } => SubprocProbe::Builtin(lookup_builtin_probe(*id)),
             ResolvedToolProbe::UserCmd { args } => SubprocProbe::UserCmd(args.clone()),
         });
-
-        // 1. Check version cache first (only for probed tools)
-        if let Some(strategy) = probe_strategy {
+        if let Some(strategy) = strategy {
+            let cmd_sig = strategy.sig();
+            let resolved_str = found.resolved_path.to_string_lossy();
             if !opts.fresh
-                && let Some(entry) = ver_cache.entries.get(tool_id)
-                && entry.resolved_path == resolved_str
-                && entry.size == found.size
-                && entry.mtime_ns == found.mtime_ns
-                && entry.is_shim == found.is_shim
-                && now.saturating_sub(entry.checked_at) < VERSION_CACHE_TTL_SECS
+                && !found.is_shim
+                && let Some(e) = ver_cache.entries.get(tool_id)
+                && e.resolved_path == resolved_str
+                && e.size == found.size
+                && e.mtime_ns == found.mtime_ns
+                && e.is_shim == found.is_shim
+                && e.cmd_sig == cmd_sig
+                && now.saturating_sub(e.checked_at) < VERSION_CACHE_TTL_SECS
             {
                 tools.insert(
                     tool_id.clone(),
-                    ToolObservation {
-                        status: entry.status,
-                        version: entry.version.clone(),
-                        version_source: VersionSource::Cache,
-                        bin_name: Some(found.bin_name.clone()),
-                        path: Some(path_str),
-                        resolved_path: Some(resolved_str),
-                        is_shim: found.is_shim,
-                    },
+                    obs_from_bin(&found, e.status, e.version.clone(), VersionSource::Cache),
                 );
                 continue;
             }
-
-            // 2. Try zero-spawn metadata resolution for built-in recipes
-            if let SubprocProbe::Builtin(recipe) = &strategy {
-                let ambiguous_name = found.bin_name == "sg" || found.bin_name == "yq";
-                if !ambiguous_name
-                    && !found.is_shim
-                    && let Some(meta_ver) = metadata.lookup(&found.bin_name, recipe.pkg_names)
-                {
-                    tools.insert(
-                        tool_id.clone(),
-                        ToolObservation {
-                            status: ToolStatus::Present,
-                            version: Some(meta_ver),
-                            version_source: VersionSource::Metadata,
-                            bin_name: Some(found.bin_name.clone()),
-                            path: Some(path_str),
-                            resolved_path: Some(resolved_str),
-                            is_shim: found.is_shim,
-                        },
-                    );
-                    continue;
-                }
+            if let SubprocProbe::Builtin(recipe) = &strategy
+                && !matches!(found.bin_name.as_str(), "sg" | "yq")
+                && !found.is_shim
+                && let Some(v) = metadata.lookup(&found.bin_name, recipe.pkg_names)
+            {
+                tools.insert(
+                    tool_id.clone(),
+                    obs_from_bin(
+                        &found,
+                        ToolStatus::Present,
+                        Some(v),
+                        VersionSource::Metadata,
+                    ),
+                );
+                continue;
             }
-
-            // 3. Queue bounded subprocess version probe (unless unsafe macOS CLT stub or Windows batch wrapper)
             if path_index.is_macos_clt_stub(&found) || found.is_batch_wrapper {
                 tools.insert(
                     tool_id.clone(),
-                    ToolObservation {
-                        status: ToolStatus::Present,
-                        version: None,
-                        version_source: VersionSource::None,
-                        bin_name: Some(found.bin_name.clone()),
-                        path: Some(path_str),
-                        resolved_path: Some(resolved_str),
-                        is_shim: found.is_shim,
-                    },
+                    obs_from_bin(&found, ToolStatus::Present, None, VersionSource::None),
                 );
             } else {
-                pending_subproc.push((tool, found, strategy));
+                pending.push((tool, found, strategy));
             }
         } else {
-            // Presence-only tool (also opportunistically attach zero-spawn metadata version!)
-            let meta_ver = metadata.lookup(&found.bin_name, &[]);
-            let ver_src = if meta_ver.is_some() {
+            let ver = metadata.lookup(&found.bin_name, &[]);
+            let src = if ver.is_some() {
                 VersionSource::Metadata
             } else {
                 VersionSource::None
             };
             tools.insert(
                 tool_id.clone(),
-                ToolObservation {
-                    status: ToolStatus::Present,
-                    version: meta_ver,
-                    version_source: ver_src,
-                    bin_name: Some(found.bin_name.clone()),
-                    path: Some(path_str),
-                    resolved_path: Some(resolved_str),
-                    is_shim: found.is_shim,
-                },
+                obs_from_bin(&found, ToolStatus::Present, ver, src),
             );
         }
     }
 
-    // Run queued version subprocesses with bounded concurrency via `std::thread::scope`
-    let mut cache_dirty = false;
-    if !pending_subproc.is_empty() {
-        let results = run_version_probes_bounded(&pending_subproc);
-        for (tool_id, found, status, version) in results {
-            let resolved_str = found.resolved_path.to_string_lossy().into_owned();
-            let path_str = found.path.to_string_lossy().into_owned();
+    if !pending.is_empty() {
+        for (tool_id, found, cmd_sig, status, version) in run_version_probes_bounded(&pending) {
             ver_cache.entries.insert(
                 tool_id.clone(),
                 CachedVersionEntry {
-                    resolved_path: resolved_str.clone(),
+                    resolved_path: found.resolved_path.to_string_lossy().into_owned(),
                     size: found.size,
                     mtime_ns: found.mtime_ns,
                     is_shim: found.is_shim,
+                    cmd_sig,
                     status,
                     version: version.clone(),
                     checked_at: now,
                 },
             );
-            cache_dirty = true;
             tools.insert(
                 tool_id,
-                ToolObservation {
-                    status,
-                    version,
-                    version_source: VersionSource::Subprocess,
-                    bin_name: Some(found.bin_name),
-                    path: Some(path_str),
-                    resolved_path: Some(resolved_str),
-                    is_shim: found.is_shim,
-                },
+                obs_from_bin(&found, status, version, VersionSource::Subprocess),
+            );
+        }
+        write_cache_best_effort(&ver_cache_path, &ver_cache);
+    }
+
+    for spec in &opts.extra_tools {
+        if tools.contains_key(&spec.id) {
+            continue;
+        }
+        let mut names = spec.bins.clone();
+        if !names.contains(&spec.id) {
+            names.push(spec.id.clone());
+        }
+        if let Some(found) = path_index.find_any(&names) {
+            let ver = metadata.lookup(&found.bin_name, &[]);
+            let src = if ver.is_some() {
+                VersionSource::Metadata
+            } else {
+                VersionSource::None
+            };
+            tools.insert(
+                spec.id.clone(),
+                obs_from_bin(found, ToolStatus::Present, ver, src),
             );
         }
     }
 
-    if cache_dirty {
-        write_cache_best_effort(&ver_cache_path, &ver_cache);
-    }
-
-    // Extra unmanaged bins from user dirs (excluding known catalog tools & noise)
     let noise: HashSet<&str> = DEFAULT_NOISE_BINS
         .iter()
         .copied()
@@ -279,11 +282,10 @@ pub fn collect_local_facts(
     let extra_bins: Vec<String> = path_index
         .extra_candidates
         .iter()
-        .filter(|b| !seen_bin_names.contains(*b) && !noise.contains(b.as_str()))
+        .filter(|b| !seen_bins.contains(*b) && !noise.contains(b.as_str()))
         .cloned()
         .collect();
 
-    // Collect sysctl & env facts requested by doctor rules or RPC
     let mut sysctl_keys: BTreeSet<String> = opts.extra_sysctls.iter().cloned().collect();
     let mut env_keys: BTreeSet<String> = opts.extra_env_vars.iter().cloned().collect();
     for rule in user.doctor.values() {
@@ -293,22 +295,18 @@ pub fn collect_local_facts(
             env_keys.insert(k.to_owned());
         }
     }
-
-    let mut sysctls = BTreeMap::new();
-    for k in sysctl_keys {
-        if let Some(v) = read_sysctl(&k) {
-            sysctls.insert(k, v);
-        }
-    }
-    let mut env_vars = BTreeMap::new();
-    for k in env_keys {
-        if let Ok(v) = std::env::var(&k) {
-            let trimmed = v.trim();
-            if !trimmed.is_empty() {
-                env_vars.insert(k, trimmed.to_owned());
-            }
-        }
-    }
+    let sysctls = sysctl_keys
+        .into_iter()
+        .filter_map(|k| read_sysctl(&k).map(|v| (k, v)))
+        .collect();
+    let env_vars = env_keys
+        .into_iter()
+        .filter_map(|k| {
+            let v = std::env::var(&k).ok()?;
+            let t = v.trim();
+            (!t.is_empty()).then(|| (k, hash_env_value(t)))
+        })
+        .collect();
 
     let mut facts = HostFacts {
         host,
@@ -318,16 +316,14 @@ pub fn collect_local_facts(
         wsl,
         env_tags,
         collected_at: now,
-        hw: hw_facts,
-        live: live_facts,
+        hw,
+        live,
         tools,
         extra_bins,
         probes: BTreeMap::new(),
         sysctls,
         env_vars,
     };
-
-    // Evaluate trusted local custom probes (e.g. layr, rapl, cargo_cfg, playwright)
     facts.probes = evaluate_custom_probes(
         &user.probes,
         &facts,
@@ -337,120 +333,129 @@ pub fn collect_local_facts(
         &mid,
         opts.fresh,
     );
-
     facts
 }
 
 /// Ad-hoc `which`-style check for arbitrary tool names (used by `routier has` and `_rpc`).
 pub fn check_specific_tools(
     names: &[String],
+    extra_tools: &[RpcToolSpec],
     catalog: &CompiledCatalog,
     local_facts: &HostFacts,
     repo_root: Option<&Path>,
 ) -> BTreeMap<String, ToolObservation> {
     let mut out = BTreeMap::new();
-    let wsl = is_wsl();
-    let path_index = PathIndex::build(repo_root, &[], wsl);
+    let path_index = PathIndex::build(repo_root, &[], is_wsl());
 
     for raw in names {
-        let canon = catalog.resolve_tool_id(raw);
-        if let Some(obs) = local_facts.tools.get(canon) {
-            out.insert(raw.clone(), obs.clone());
-            continue;
-        }
-        // Check directly in PATH index (never executes unknown binaries!)
-        if let Some(found) = path_index.find_any(&[canon.to_owned(), raw.clone()]) {
+        if raw.eq_ignore_ascii_case("routier") {
+            let exe = std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
             out.insert(
                 raw.clone(),
                 ToolObservation {
                     status: ToolStatus::Present,
-                    version: None,
-                    version_source: VersionSource::None,
-                    bin_name: Some(found.bin_name.clone()),
-                    path: Some(found.path.to_string_lossy().into_owned()),
-                    resolved_path: Some(found.resolved_path.to_string_lossy().into_owned()),
-                    is_shim: found.is_shim,
-                },
-            );
-        } else {
-            out.insert(
-                raw.clone(),
-                ToolObservation {
-                    status: ToolStatus::Absent,
-                    version: None,
-                    version_source: VersionSource::None,
-                    bin_name: None,
-                    path: None,
-                    resolved_path: None,
+                    version: Some(env!("CARGO_PKG_VERSION").to_owned()),
+                    version_source: VersionSource::Metadata,
+                    bin_name: Some("routier".to_owned()),
+                    path: exe.clone(),
+                    resolved_path: exe,
                     is_shim: false,
                 },
             );
+            continue;
         }
+        let canon = catalog.resolve_tool_id(raw);
+        let direct_alias_conflict = if canon != raw
+            && let Some(obs) = local_facts.tools.get(canon)
+            && obs.bin_name.as_deref() != Some(raw.as_str())
+            && let Some(found) = path_index.find_any(std::slice::from_ref(raw))
+            && let Some(ResolvedToolProbe::Builtin { id }) =
+                catalog.tools.get(canon).and_then(|t| t.probe.as_ref())
+        {
+            let (st, ver) =
+                probe_one_version(found, &SubprocProbe::Builtin(lookup_builtin_probe(*id)));
+            Some(obs_from_bin(found, st, ver, VersionSource::Subprocess))
+        } else {
+            None
+        };
+        let obs = direct_alias_conflict
+            .or_else(|| local_facts.tools.get(canon).cloned())
+            .or_else(|| {
+                extra_tools
+                    .iter()
+                    .find(|s| {
+                        s.id.eq_ignore_ascii_case(raw)
+                            || s.aka.iter().any(|a| a.eq_ignore_ascii_case(raw))
+                    })
+                    .and_then(|s| local_facts.tools.get(&s.id).cloned())
+            })
+            .or_else(|| {
+                path_index
+                    .find_any(&[canon.to_owned(), raw.clone()])
+                    .map(|f| obs_from_bin(f, ToolStatus::Present, None, VersionSource::None))
+            })
+            .unwrap_or(ToolObservation {
+                status: ToolStatus::Absent,
+                version: None,
+                version_source: VersionSource::None,
+                bin_name: None,
+                path: None,
+                resolved_path: None,
+                is_shim: false,
+            });
+        out.insert(raw.clone(), obs);
     }
-
     out
 }
 
 fn locate_tool(tool: &ResolvedTool, path_index: &PathIndex) -> Option<DiscoveredBin> {
-    let os_override = match std::env::consts::OS {
+    let ov = match std::env::consts::OS {
         "linux" => tool.os.linux.as_ref(),
         "macos" => tool.os.macos.as_ref(),
         "windows" => tool.os.windows.as_ref(),
         _ => None,
     };
-
-    if let Some(ov) = os_override {
+    if let Some(ov) = ov {
         if let Some(bins) = &ov.bin {
             let names: Vec<String> = bins.iter().map(|b| b.as_str().to_owned()).collect();
             if let Some(found) = path_index.find_any(&names) {
                 return Some(found.clone());
             }
         }
-        if let Some(paths) = &ov.path {
-            for p in paths {
-                if let Some(found) = path_index.check_explicit_path(p) {
-                    return Some(found);
-                }
-            }
+        if let Some(paths) = &ov.path
+            && let Some(found) = paths.iter().find_map(|p| path_index.check_explicit_path(p))
+        {
+            return Some(found);
         }
     }
-
     path_index.find_any(&tool.bins).cloned()
 }
 
 fn run_version_probes_bounded(
     tasks: &[(&ResolvedTool, DiscoveredBin, SubprocProbe)],
-) -> Vec<(String, DiscoveredBin, ToolStatus, Option<String>)> {
-    let next_idx = Mutex::new(0usize);
+) -> Vec<(String, DiscoveredBin, String, ToolStatus, Option<String>)> {
+    let next = AtomicUsize::new(0);
     let results = Mutex::new(Vec::with_capacity(tasks.len()));
-    let workers = MAX_PARALLEL_VERSION_WORKERS.min(tasks.len());
-
     std::thread::scope(|s| {
-        for _ in 0..workers {
+        for _ in 0..MAX_PARALLEL_VERSION_WORKERS.min(tasks.len()) {
             s.spawn(|| {
                 loop {
-                    let idx = {
-                        let mut guard = next_idx
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let i = *guard;
-                        if i >= tasks.len() {
-                            break;
-                        }
-                        *guard += 1;
-                        i
-                    };
-                    let (tool, found, strategy) = &tasks[idx];
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    if i >= tasks.len() {
+                        break;
+                    }
+                    let (tool, found, strategy) = &tasks[i];
                     let (status, ver) = probe_one_version(found, strategy);
                     results
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .push((tool.id.clone(), found.clone(), status, ver));
+                        .push((tool.id.clone(), found.clone(), strategy.sig(), status, ver));
                 }
             });
         }
     });
-
     results
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)

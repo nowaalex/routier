@@ -24,6 +24,10 @@ confidence-threshold = 0.8
 multiple-versions = "allow"
 wildcards = "deny"
 highlight = "all"
+deny = [
+    { name = "serde-value", reason = "only strictly typed serde deserialization is allowed" },
+    { name = "erased-serde", reason = "only strictly typed serde deserialization is allowed" },
+]
 
 [sources]
 unknown-registry = "deny"

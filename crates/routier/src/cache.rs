@@ -52,6 +52,8 @@ pub struct CachedVersionEntry {
     pub size: u64,
     pub mtime_ns: i128,
     pub is_shim: bool,
+    #[serde(default)]
+    pub cmd_sig: String,
     pub status: ToolStatus,
     pub version: Option<String>,
     pub checked_at: u64,
@@ -108,13 +110,23 @@ pub struct CachedProbeEntry {
 pub struct RemoteHostCache {
     pub format: u32,
     pub received_at: u64,
+    #[serde(default)]
+    pub routier_version: Option<String>,
     pub facts: HostFacts,
+}
+
+/// Negative cache entry remembering both timestamp and last error reason.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct UnreachableEntry {
+    pub at: u64,
+    #[serde(default)]
+    pub error: String,
 }
 
 /// Short negative cache (60s) of unreachable hosts so repeated invocations don't stall.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct UnreachableCache {
-    pub hosts: BTreeMap<String, u64>,
+    pub hosts: BTreeMap<String, UnreachableEntry>,
 }
 
 /// Cache directory layout helper.

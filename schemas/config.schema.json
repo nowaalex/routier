@@ -650,6 +650,14 @@
       },
       "additionalProperties": false
     },
+    "GpuFilter": {
+      "description": "Hard GPU filter for `routier pick --gpu` and `[pick.<intent>].require_gpu`.",
+      "type": "string",
+      "enum": [
+        "any",
+        "discrete"
+      ]
+    },
     "GroupSpec": {
       "description": "Group metadata or patch with optional parent pointer (`in`) and display `rank`.",
       "type": "object",
@@ -906,6 +914,15 @@
       "description": "Declarative host-selection rule for `routier pick <intent>` and `routier guide`.",
       "type": "object",
       "properties": {
+        "min_threads": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "format": "uint",
+          "default": null,
+          "minimum": 0
+        },
         "order": {
           "type": "array",
           "default": [],
@@ -926,6 +943,24 @@
           "items": {
             "$ref": "#/$defs/EntityId"
           }
+        },
+        "require_ac": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "require_gpu": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/GpuFilter"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "require_os": {
           "type": "array",
