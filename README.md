@@ -6,7 +6,7 @@
 
 **Live hardware, toolchain, and multi-host capability registry for coding agents (and humans).**
 
-[![CI](https://github.com/nowaalex/routier/actions/workflows/ci.yml/badge.svg)](https://github.com/nowaalex/routier/actions/workflows/ci.yml)
+[![CI](https://github.com/nowaalex/routier/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/nowaalex/routier/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/nowaalex/routier)](https://github.com/nowaalex/routier/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
