@@ -1,12 +1,20 @@
-<img src="assets/icon.svg" width="64" height="64" alt="Routier">
+<div align="center">
+
+<img src="assets/icon.svg" width="96" height="96" alt="Routier">
 
 # routier
+
+**Live hardware, toolchain, and multi-host capability registry for coding agents (and humans).**
 
 [![CI](https://github.com/nowaalex/routier/actions/workflows/ci.yml/badge.svg)](https://github.com/nowaalex/routier/actions/workflows/ci.yml)
 [![Release](https://img.shields.io/github/v/release/nowaalex/routier)](https://github.com/nowaalex/routier/releases)
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](LICENSE-MIT)
 
-**Live hardware, toolchain, and multi-host capability registry for coding agents (and humans).**
+<p>
+  <img src="assets/hero.webp" width="840" alt="Routier — maritime navigator's chart linking a laptop outpost, a build-hub lighthouse, and a container and GPU shipyard">
+</p>
+
+</div>
 
 Named after the maritime *routier* (*rutter*) — a navigator's compact handbook of every port, its provisions, and its hazards — `routier` gives coding agents an instant (~10 ms), token-efficient snapshot of what is installed locally and across an SSH fleet, which tool fits a task, and where hosts have drifted.
 

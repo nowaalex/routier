@@ -1,4 +1,148 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
-  <rect width="64" height="64" rx="14" fill="#0284c7"/>
-  <text x="32" y="32" dy="0.35em" text-anchor="middle" font-family="ui-sans-serif, system-ui, -apple-system, sans-serif" font-size="32" font-weight="600" fill="#ffffff">R</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <!-- Deep ocean chart squircle gradient matched to hero palette -->
+    <linearGradient id="bg" x1="10" y1="6" x2="118" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#132B4C"/>
+      <stop offset="50%" stop-color="#0B1A30"/>
+      <stop offset="100%" stop-color="#07101F"/>
+    </linearGradient>
+
+    <!-- Crisp subtle inner rim (clean edge on both GitHub light & dark themes) -->
+    <linearGradient id="rim" x1="6" y1="6" x2="122" y2="122" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.42"/>
+      <stop offset="48%" stop-color="#F4C465" stop-opacity="0.34"/>
+      <stop offset="100%" stop-color="#1E3A5F" stop-opacity="0.48"/>
+    </linearGradient>
+
+    <!-- Soft ambient cyan glow behind compass -->
+    <radialGradient id="centerGlow" cx="64" cy="64" r="46" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8" stop-opacity="0.20"/>
+      <stop offset="58%" stop-color="#0EA5E9" stop-opacity="0.05"/>
+      <stop offset="100%" stop-color="#07101F" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Warm beacon glow around the picked NE destination port -->
+    <radialGradient id="beaconGlow" cx="94.4" cy="33.6" r="24" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#F5C257" stop-opacity="0.58"/>
+      <stop offset="48%" stop-color="#E5A93C" stop-opacity="0.18"/>
+      <stop offset="100%" stop-color="#E5A93C" stop-opacity="0"/>
+    </radialGradient>
+
+    <!-- Active route arc gradient (NW cyan -> NE brass gold -> SE seafoam) -->
+    <linearGradient id="routeArc" x1="33.6" y1="33.6" x2="94.4" y2="94.4" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#38BDF8"/>
+      <stop offset="50%" stop-color="#F4C465"/>
+      <stop offset="100%" stop-color="#2DD4BF"/>
+    </linearGradient>
+
+    <!-- Faceted brass gold needle gradients (local rotated coords) -->
+    <linearGradient id="goldLight" x1="0" y1="-35" x2="-11.5" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFF2BD"/>
+      <stop offset="42%" stop-color="#F6C554"/>
+      <stop offset="100%" stop-color="#DC9521"/>
+    </linearGradient>
+    <linearGradient id="goldDark" x1="0" y1="-35" x2="11.5" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#E5A42E"/>
+      <stop offset="100%" stop-color="#9E5B0E"/>
+    </linearGradient>
+
+    <!-- Faceted silver/ivory counter-blade gradients -->
+    <linearGradient id="silverLight" x1="0" y1="35" x2="-11.5" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="65%" stop-color="#DDE7F3"/>
+      <stop offset="100%" stop-color="#AEC2D8"/>
+    </linearGradient>
+    <linearGradient id="silverDark" x1="0" y1="35" x2="11.5" y2="0" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#9BB0C7"/>
+      <stop offset="100%" stop-color="#566E8A"/>
+    </linearGradient>
+
+    <!-- Subtle drop shadow for main compass needle -->
+    <filter id="needleShadow" x="-30%" y="-30%" width="160%" height="160%">
+      <feDropShadow dx="0" dy="2" stdDeviation="2.4" flood-color="#02060F" flood-opacity="0.7"/>
+    </filter>
+  </defs>
+
+  <!-- Squircle container -->
+  <rect x="2" y="2" width="124" height="124" rx="28" fill="url(#bg)"/>
+  <rect x="2.75" y="2.75" width="122.5" height="122.5" rx="27.25" stroke="url(#rim)" stroke-width="1.5"/>
+
+  <!-- Ambient glows -->
+  <circle cx="64" cy="64" r="48" fill="url(#centerGlow)"/>
+  <circle cx="94.4" cy="33.6" r="24" fill="url(#beaconGlow)"/>
+
+  <!-- Subtle cartographic rhumb crosshairs -->
+  <g stroke="#38BDF8" stroke-opacity="0.10" stroke-width="1">
+    <line x1="64" y1="15" x2="64" y2="113"/>
+    <line x1="15" y1="64" x2="113" y2="64"/>
+    <line x1="29" y1="29" x2="99" y2="99"/>
+    <line x1="99" y1="29" x2="29" y2="99"/>
+  </g>
+
+  <!-- Dashed maritime azimuth calibration ring -->
+  <circle cx="64" cy="64" r="43" stroke="#38BDF8" stroke-opacity="0.22" stroke-width="1.5" stroke-dasharray="3 4"/>
+
+  <!-- Cardinal ticks outside azimuth ring -->
+  <g stroke-width="1.9" stroke-linecap="round">
+    <!-- North brass tick -->
+    <line x1="64" y1="13.5" x2="64" y2="18.5" stroke="#F4C465" stroke-opacity="0.88"/>
+    <!-- East / South / West cyan-slate ticks -->
+    <line x1="114.5" y1="64" x2="109.5" y2="64" stroke="#7DD3FC" stroke-opacity="0.55"/>
+    <line x1="64" y1="114.5" x2="64" y2="109.5" stroke="#7DD3FC" stroke-opacity="0.50"/>
+    <line x1="13.5" y1="64" x2="18.5" y2="64" stroke="#7DD3FC" stroke-opacity="0.50"/>
+  </g>
+
+  <!-- Active fleet route arc: NW -> NE -> SE -->
+  <path d="M 33.6 33.6 A 43 43 0 0 1 94.4 94.4" stroke="url(#routeArc)" stroke-width="2.9" stroke-linecap="round"/>
+
+  <!-- Inner brass-tinted compass ring -->
+  <circle cx="64" cy="64" r="24" stroke="#38BDF8" stroke-opacity="0.24" stroke-width="1.2"/>
+
+  <!-- Secondary 4-point cardinal rose (N / E / S / W) -->
+  <g>
+    <!-- North -->
+    <polygon points="64,33 58,58 64,64" fill="#60A5FA" fill-opacity="0.72"/>
+    <polygon points="64,33 70,58 64,64" fill="#1C4673" fill-opacity="0.92"/>
+    <!-- East -->
+    <polygon points="95,64 70,58 64,64" fill="#60A5FA" fill-opacity="0.72"/>
+    <polygon points="95,64 70,70 64,64" fill="#1C4673" fill-opacity="0.92"/>
+    <!-- South -->
+    <polygon points="64,95 70,70 64,64" fill="#60A5FA" fill-opacity="0.56"/>
+    <polygon points="64,95 58,70 64,64" fill="#153558" fill-opacity="0.92"/>
+    <!-- West -->
+    <polygon points="33,64 58,70 64,64" fill="#60A5FA" fill-opacity="0.56"/>
+    <polygon points="33,64 58,58 64,64" fill="#153558" fill-opacity="0.92"/>
+  </g>
+
+  <!-- Primary faceted navigator's compass needle pointing NE (-45 deg) -->
+  <g transform="translate(64 64) rotate(45)" filter="url(#needleShadow)">
+    <!-- NE primary brass-gold blade -->
+    <polygon points="0,-35 -11.5,0 0,0" fill="url(#goldLight)"/>
+    <polygon points="0,-35 11.5,0 0,0" fill="url(#goldDark)"/>
+    <!-- SW counter silver-ivory blade -->
+    <polygon points="0,35 -11.5,0 0,0" fill="url(#silverLight)"/>
+    <polygon points="0,35 11.5,0 0,0" fill="url(#silverDark)"/>
+    <!-- Crisp specular ridge along brass spine -->
+    <line x1="0" y1="-33" x2="0" y2="-7.5" stroke="#FFFBEB" stroke-opacity="0.72" stroke-width="0.95" stroke-linecap="round"/>
+  </g>
+
+  <!-- Center chronometer pivot -->
+  <circle cx="64" cy="64" r="7.5" fill="#09162B" stroke="#F4C465" stroke-width="2.1"/>
+  <circle cx="64" cy="64" r="2.9" fill="#38BDF8"/>
+
+  <!-- Fleet port nodes with clean dark collars so the arc joins crisply -->
+  <!-- NW peer port -->
+  <circle cx="33.6" cy="33.6" r="6.8" fill="#0B1C34"/>
+  <circle cx="33.6" cy="33.6" r="5.3" fill="#09162B" stroke="#38BDF8" stroke-width="2.5"/>
+  <circle cx="33.6" cy="33.6" r="1.8" fill="#E0F2FE"/>
+
+  <!-- SE peer port -->
+  <circle cx="94.4" cy="94.4" r="6.8" fill="#0A182D"/>
+  <circle cx="94.4" cy="94.4" r="5.3" fill="#09162B" stroke="#2DD4BF" stroke-width="2.5"/>
+  <circle cx="94.4" cy="94.4" r="1.8" fill="#CCFBF1"/>
+
+  <!-- NE picked destination port (glowing warm brass-gold beacon with clean collar) -->
+  <circle cx="94.4" cy="33.6" r="9.6" fill="#0C1E37" fill-opacity="0.88" stroke="#F4C465" stroke-opacity="0.48" stroke-width="1.4"/>
+  <circle cx="94.4" cy="33.6" r="5.8" fill="#F5C257"/>
+  <circle cx="94.4" cy="33.6" r="2.5" fill="#FFFBEB"/>
 </svg>
