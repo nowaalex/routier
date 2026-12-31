@@ -2,12 +2,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use etcetera::BaseStrategy;
+use serde::de::DeserializeOwned;
 use thiserror::Error;
 
 use routier_core::facts::RepoContext;
 use routier_core::merge::{CompiledCatalog, LayerTrust, PackLayer, compile_catalog};
 use routier_core::model::{PackFile, RepoConfig, UserConfig};
-use routier_core::validate::{LeakScanContext, validate_pack};
+use routier_core::validate::{LeakScanContext, ValidationIssueKind, validate_pack};
 
 use crate::builtins::{BUILTIN_PACK_SOURCES, load_builtin_pack};
 use crate::cache::CachePaths;
@@ -94,6 +95,35 @@ fn read_str(path: &Path) -> Result<String, ConfigError> {
     })
 }
 
+fn parse_toml<T: DeserializeOwned>(path: &Path, raw: &str) -> Result<T, ConfigError> {
+    toml::from_str(raw).map_err(|e| ConfigError::Toml {
+        path: path.to_path_buf(),
+        message: e.to_string(),
+    })
+}
+
+fn load_community_pack(pref: &str, config_dir: &Path) -> Result<PackFile, ConfigError> {
+    let cand = expand_tilde(pref, config_dir);
+    if !cand.is_file() {
+        return Err(ConfigError::UnknownPack {
+            id: pref.to_owned(),
+        });
+    }
+    let pack: PackFile = parse_toml(&cand, &read_str(&cand)?)?;
+    let report = validate_pack(&pack, &LeakScanContext::default());
+    if let Some(bad) = report
+        .issues
+        .iter()
+        .find(|i| i.kind == ValidationIssueKind::DangerousChar)
+    {
+        return Err(ConfigError::UnsafePack {
+            path: cand,
+            message: format!("{}: {}", bad.path, bad.message),
+        });
+    }
+    Ok(pack)
+}
+
 /// Load config, packs, and the trusted repo config. `lenient` (used by `_rpc`) degrades
 /// config errors to a warning so an outdated peer still answers.
 pub fn load_environment(cwd: &Path, lenient: bool) -> Result<LoadedEnv, ConfigError> {
@@ -133,43 +163,16 @@ pub fn load_environment(cwd: &Path, lenient: bool) -> Result<LoadedEnv, ConfigEr
             ));
             continue;
         }
-        let cand = expand_tilde(pref, &paths.config_dir);
-        if cand.is_file() {
-            let pack = match read_str(&cand).and_then(|raw| {
-                toml::from_str::<PackFile>(&raw).map_err(|e| ConfigError::Toml {
-                    path: cand.clone(),
-                    message: e.to_string(),
-                })
-            }) {
-                Ok(p) => p,
-                Err(e) if lenient => {
-                    config_warning = Some(format!("remote pack '{pref}' error (skipped): {e}"));
-                    continue;
-                }
-                Err(e) => return Err(e),
-            };
-            let report = validate_pack(&pack, &LeakScanContext::default());
-            if let Some(bad) =
-                (report.issues.iter()).find(|i| i.message.contains("disallowed control/bidi"))
-            {
-                if lenient {
-                    config_warning = Some(format!("remote unsafe pack '{pref}' (skipped)"));
-                    continue;
-                }
-                return Err(ConfigError::UnsafePack {
-                    path: cand,
-                    message: format!("{}: {}", bad.path, bad.message),
-                });
-            }
-            owned_packs.push((
+        match load_community_pack(pref, &paths.config_dir) {
+            Ok(pack) => owned_packs.push((
                 pack.pack.id.as_str().to_owned(),
                 LayerTrust::CommunityPack,
                 pack,
-            ));
-        } else if lenient {
-            config_warning = Some(format!("remote missing pack '{pref}' (skipped)"));
-        } else {
-            return Err(ConfigError::UnknownPack { id: pref.clone() });
+            )),
+            Err(e) if lenient => {
+                config_warning = Some(format!("remote pack '{pref}' skipped: {e}"));
+            }
+            Err(e) => return Err(e),
         }
     }
 
@@ -186,13 +189,7 @@ pub fn load_environment(cwd: &Path, lenient: bool) -> Result<LoadedEnv, ConfigEr
         && let Ok(bytes) = fs::read(&rf)
     {
         if TrustStore::load(&paths.trust_file).is_trusted(&rf, &bytes) {
-            let rcfg: RepoConfig =
-                toml::from_str(&String::from_utf8_lossy(&bytes)).map_err(|e| {
-                    ConfigError::Toml {
-                        path: rf.clone(),
-                        message: e.to_string(),
-                    }
-                })?;
+            let rcfg: RepoConfig = parse_toml(&rf, &String::from_utf8_lossy(&bytes))?;
             repo_loaded = Some((
                 format!("repo:{}", rf.display()),
                 LayerTrust::RepoTrusted,

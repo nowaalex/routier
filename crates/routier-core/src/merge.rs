@@ -52,7 +52,6 @@ pub struct ResolvedTool {
     pub core: bool,
     pub os: OsToolOverrides,
     pub when: Option<WhenPredicate>,
-    pub defined_in_builtin: bool,
     pub provenance: Vec<ProvenanceRecord>,
 }
 
@@ -137,18 +136,20 @@ impl CompiledCatalog {
     }
 
     pub fn root_group_of<'a>(&'a self, group_id: &'a str) -> &'a str {
-        let (mut cur, mut seen) = (group_id, HashSet::new());
-        while let Some(g) = self.groups.get(cur) {
-            if !seen.insert(cur) {
-                break;
-            }
-            match g.parent.as_deref() {
-                Some(p) if self.groups.contains_key(p) => cur = p,
-                _ => break,
-            }
-        }
-        cur
+        group_chain(&self.groups, group_id)
+            .take_while(|id| self.groups.contains_key(*id))
+            .last()
+            .unwrap_or(group_id)
     }
+}
+
+/// `start`, its parent, grandparent, and so on (bounded, so even a cyclic input terminates).
+fn group_chain<'a>(
+    groups: &'a IndexMap<String, ResolvedGroup>,
+    start: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    let parent = |id: &&'a str| groups.get(*id)?.parent.as_deref();
+    std::iter::successors(Some(start), parent).take(groups.len() + 1)
 }
 
 fn default_view(id: &str) -> ResolvedView {
@@ -175,7 +176,7 @@ pub fn compile_catalog(
     user: &UserConfig,
     repo: Option<(&str, LayerTrust, &RepoConfig)>,
 ) -> CompiledCatalog {
-    let mut builtin_tools: HashSet<String> = pack_layers
+    let builtin_tools: HashSet<String> = pack_layers
         .iter()
         .filter(|l| l.trust == LayerTrust::BuiltIn)
         .flat_map(|l| l.pack.tools.keys().map(ToString::to_string))
@@ -213,9 +214,6 @@ pub fn compile_catalog(
         let origin = Origin::new(&layer.source, layer.trust);
         apply_layer(&mut cat, origin, &pack.groups, &pack.intents, &pack.views);
         for (id, s) in &pack.tools {
-            if layer.trust == LayerTrust::BuiltIn {
-                builtin_tools.insert(id.to_string());
-            }
             apply_tool(&mut cat, origin, id, s.into(), &builtin_tools);
         }
     }
@@ -224,13 +222,14 @@ pub fn compile_catalog(
     apply_layer(&mut cat, origin, &user.groups, &user.intents, &user.views);
     for (id, s) in &user.tools {
         let target = if cat.tools.contains_key(id.as_str()) {
-            id.to_string()
+            id.as_str()
         } else {
             cat.tools
                 .values()
                 .find(|t| t.aka.iter().any(|a| a.eq_ignore_ascii_case(id)))
-                .map_or_else(|| id.to_string(), |t| t.id.clone())
-        };
+                .map_or(id.as_str(), |t| t.id.as_str())
+        }
+        .to_owned();
         apply_tool(&mut cat, origin, &target, s.clone(), &builtin_tools);
     }
     let mut default_view = user.default_view.as_ref();
@@ -337,7 +336,7 @@ fn apply_groups(
             continue;
         }
         if let Some(p) = &spec.parent
-            && would_create_cycle(&cat.groups, key, p)
+            && group_chain(&cat.groups, p).any(|ancestor| ancestor == key)
         {
             cat.warnings.push(format!(
                 "{}: rejected cyclic group parent '{key}' -> '{p}'",
@@ -371,53 +370,27 @@ fn apply_groups(
     }
 }
 
-fn would_create_cycle(groups: &IndexMap<String, ResolvedGroup>, child: &str, parent: &str) -> bool {
-    if child == parent {
-        return true;
-    }
-    let (mut cur, mut seen) = (parent, HashSet::new());
-    while let Some(g) = groups.get(cur) {
-        if !seen.insert(cur) {
-            return true;
-        }
-        match g.parent.as_deref() {
-            Some(p) if p == child => return true,
-            Some(p) => cur = p,
-            None => return false,
-        }
-    }
-    false
-}
-
 fn apply_tool(
     cat: &mut CompiledCatalog,
     origin: Origin<'_>,
     id: &str,
-    spec: UserToolSpec,
+    mut spec: UserToolSpec,
     builtin_tools: &HashSet<String>,
 ) {
     if spec.remove {
         cat.tools.shift_remove(id);
         return;
     }
-    let probe = spec
-        .probe
-        .map(|id| ResolvedToolProbe::Builtin { id })
-        .or(spec
-            .version_cmd
-            .map(|args| ResolvedToolProbe::UserCmd { args }));
-    let (bin, aka) = (
-        spec.bin.as_deref().map(strings),
-        spec.aka.as_deref().map(strings),
-    );
-    let is_builtin = builtin_tools.contains(id);
-    let can_override_detection =
-        !is_builtin || matches!(origin.trust, LayerTrust::BuiltIn | LayerTrust::UserConfig);
-    let warn_blocked = |cat: &mut CompiledCatalog| {
+    // Only built-in packs and the user's own config may change how a built-in tool is detected.
+    let trusted = matches!(origin.trust, LayerTrust::BuiltIn | LayerTrust::UserConfig);
+    if builtin_tools.contains(id) && !trusted {
         for (field, set) in [
-            ("bin", bin.is_some()),
-            ("os", spec.os.is_some()),
-            ("probe", probe.is_some()),
+            ("bin", spec.bin.take().is_some()),
+            ("os", spec.os.take().is_some()),
+            (
+                "probe",
+                spec.probe.take().is_some() || spec.version_cmd.take().is_some(),
+            ),
         ] {
             if set {
                 cat.warnings.push(format!(
@@ -426,41 +399,35 @@ fn apply_tool(
                 ));
             }
         }
-    };
+    }
+    let probe = spec
+        .probe
+        .map(|id| ResolvedToolProbe::Builtin { id })
+        .or_else(|| {
+            spec.version_cmd
+                .map(|args| ResolvedToolProbe::UserCmd { args })
+        });
+    let bins = spec.bin.as_deref().map(strings);
+    let aka = spec.aka.as_deref().map(strings);
 
     let Some(tool) = cat.tools.get_mut(id) else {
-        if !can_override_detection {
-            warn_blocked(cat);
-        }
         let group = spec.group.as_deref().unwrap_or("other").to_owned();
         cat.tools.insert(
             id.to_owned(),
             ResolvedTool {
                 id: id.to_owned(),
-                bins: if can_override_detection {
-                    bin.unwrap_or_else(|| vec![id.to_owned()])
-                } else {
-                    vec![id.to_owned()]
-                },
+                bins: bins.unwrap_or_else(|| vec![id.to_owned()]),
                 aka: aka.unwrap_or_default(),
-                probe: can_override_detection.then_some(probe).flatten(),
+                probe,
                 core: spec.core.unwrap_or(false),
-                os: if can_override_detection {
-                    spec.os.unwrap_or_default()
-                } else {
-                    OsToolOverrides::default()
-                },
+                os: spec.os.unwrap_or_default(),
                 when: spec.when,
-                defined_in_builtin: is_builtin,
                 provenance: vec![origin.did(format!("defined in group '{group}'"))],
                 group,
             },
         );
         return;
     };
-    if origin.trust == LayerTrust::BuiltIn {
-        tool.defined_in_builtin = true;
-    }
     let mut log = |action: String| tool.provenance.push(origin.did(action));
     if let Some(g) = spec.group {
         tool.group = g.to_string();
@@ -478,13 +445,7 @@ fn apply_tool(
         tool.when = spec.when;
         log("updated when predicate".to_owned());
     }
-
-    // Only built-in packs and the user's own config may change how a built-in tool is detected.
-    if !can_override_detection {
-        warn_blocked(cat);
-        return;
-    }
-    if let Some(b) = bin {
+    if let Some(b) = bins {
         log(format!("bin = [{}]", b.join(", ")));
         tool.bins = b;
     }

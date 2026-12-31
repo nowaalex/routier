@@ -16,6 +16,7 @@ use crate::probe::exec::run_supervised;
 use crate::probe::hw::hostname;
 use crate::probe::path_index::PathIndex;
 use crate::skill::{generate_skill_md, install_skill, print_skill_check};
+use crate::ssh::short_name;
 
 #[derive(Debug, Subcommand)]
 pub enum ConfigCmd {
@@ -148,10 +149,6 @@ pub fn parse_tailscale_status_hosts(raw: &str) -> Vec<String> {
     let short: BTreeSet<&str> = names.map(short_name).collect();
     let valid = short.into_iter().filter(|n| HostId::parse(*n).is_ok());
     valid.map(str::to_owned).collect()
-}
-
-fn short_name(host: &str) -> &str {
-    host.split('.').next().unwrap_or(host)
 }
 
 pub fn write_starter_config(

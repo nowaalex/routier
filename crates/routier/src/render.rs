@@ -60,9 +60,9 @@ fn render_agent(
     let hm = user.hosts.get(local.as_str());
     let role = hm.map_or("dev", HostConfig::role);
     let arch_tag = if facts.hw.march.is_empty() {
-        facts.arch.as_str()
+        &facts.arch
     } else {
-        facts.hw.march.as_str()
+        &facts.hw.march
     };
     let load_str = facts
         .live
@@ -221,10 +221,7 @@ struct Tree<'a> {
 impl Tree<'_> {
     fn render_children(&self, parent: Option<&str>, depth: usize) -> String {
         let children = self.children.get(&parent).into_iter().flatten();
-        children
-            .map(|g| self.render(g, depth))
-            .collect::<Vec<_>>()
-            .concat()
+        children.map(|g| self.render(g, depth)).collect()
     }
 
     /// Render `group` and its descendants, or nothing when none of them has an installed tool.
@@ -326,11 +323,6 @@ fn age(h: &HostSnapshot) -> String {
     h.received_at.map_or_else(|| "?".to_owned(), format_age)
 }
 
-fn error_suffix(h: &HostSnapshot) -> String {
-    let error = h.error.as_deref();
-    error.map_or_else(String::new, |e| format!(": {e}"))
-}
-
 /// Render `routier has <tools...>`.
 pub fn render_has(catalog: &CompiledCatalog, queries: &[String], hosts: &[HostSnapshot]) -> String {
     let mut out = String::new();
@@ -370,7 +362,10 @@ pub fn render_hosts(user: &UserConfig, hosts: &[HostSnapshot]) -> String {
     let local_ver = env!("CARGO_PKG_VERSION");
     for h in hosts {
         let mark = if h.is_local { "*" } else { " " };
-        let error = error_suffix(h);
+        let error = h
+            .error
+            .as_deref()
+            .map_or_else(String::new, |e| format!(": {e}"));
         let _ = write!(out, "{mark} {:<18} {:<22} ", h.host, h.role());
         let Some(f) = &h.facts else {
             let _ = writeln!(out, "OFFLINE{error}");
@@ -455,8 +450,10 @@ pub fn render_why(why: &WhyJson<'_>) -> String {
             None => {}
         }
         for rec in &tool.provenance {
-            let origin = format!("{} ({:?})", rec.source, rec.trust);
-            row("provenance:", &format!("{origin}: {}", rec.action));
+            row(
+                "provenance:",
+                &format!("{} ({:?}): {}", rec.source, rec.trust, rec.action),
+            );
         }
     } else {
         row("tool:", &format!("{} (not in active catalog)", why.query));

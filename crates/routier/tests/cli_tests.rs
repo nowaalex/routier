@@ -953,3 +953,271 @@ fn failing_probe_and_probe_kind_change_never_verify_or_reuse_stale_cache() {
         .stdout(predicate::str::contains("unverified"))
         .stdout(predicate::str::contains("9.9.9").not());
 }
+
+#[test]
+fn missing_file_env_and_sysctl_probes_are_unset_facts_not_empty_ones() {
+    let home = TempDir::new().unwrap();
+    let cfg_dir = home.path().join("config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    // An explicitly empty `default` opts a command probe into `unset`, also from the TTL cache.
+    let specs = [
+        (
+            "file",
+            "kind = \"file_hash\"\npath = \"~/routier-no-such-file\"",
+        ),
+        ("env", "kind = \"env\"\nvar = \"ROUTIER_NO_SUCH_VAR\""),
+        (
+            "sys",
+            "kind = \"sysctl\"\nkey = \"kernel.routier_no_such_key\"",
+        ),
+        (
+            "cmd",
+            "kind = \"command\"\ncmd = [\"routier-no-such-cmd\"]\ndefault = \"\"\nttl_secs = 600",
+        ),
+    ];
+    let sections = specs.map(|(id, spec)| {
+        format!("[probes.{id}]\n{spec}\n[doctor.{id}]\nfact = \"probe.{id}\"\nassert = {{ kind = \"same-fleet\" }}\n")
+    });
+    let cfg = format!("schema = 1\n{}", sections.concat());
+    fs::write(cfg_dir.join("config.toml"), cfg).unwrap();
+    for _ in 0..2 {
+        let mut check = routier_cmd(&home).arg("doctor").assert().code(1);
+        for id in ["file", "env", "sys", "cmd"] {
+            check = check.stdout(predicate::str::contains(format!(
+                "fact 'probe.{id}' is unset on all hosts"
+            )));
+        }
+        routier_cmd(&home)
+            .args(["hosts", "--json"])
+            .assert()
+            .success()
+            .stdout(predicate::str::contains("\"probes\":{}"));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn skill_targets_include_codex_profiles_and_collapse_symlinked_ones() {
+    use std::os::unix::fs::symlink;
+
+    let home = TempDir::new().unwrap();
+    let dir = |rel: &str| home.path().join(rel);
+    for rel in [
+        ".agents/skills/routier",
+        ".claude/skills",
+        ".codex/skills",
+        ".codex-abs",
+        ".codex-rel",
+        ".codex-own",
+    ] {
+        fs::create_dir_all(dir(rel)).unwrap();
+    }
+    fs::write(dir(".codex-notes"), "not a profile directory").unwrap();
+    symlink(dir(".codex/skills"), dir(".codex-abs/skills")).unwrap();
+    symlink("../.codex/skills", dir(".codex-rel/skills")).unwrap();
+    symlink(dir(".codex"), dir(".codex-whole")).unwrap();
+    symlink(
+        "../../.agents/skills/routier",
+        dir(".claude/skills/routier"),
+    )
+    .unwrap();
+
+    let expected: Vec<PathBuf> = [".agents", ".codex", ".codex-own"]
+        .map(|base| dir(base).join("skills/routier"))
+        .to_vec();
+    // Identical before and after installation, i.e. whether or not the directories exist yet.
+    assert_eq!(
+        routier::skill::detect_installed_agent_dirs(home.path()),
+        expected
+    );
+    routier_cmd(&home)
+        .args(["skill", "install"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("installed ->").count(3));
+    assert_eq!(
+        routier::skill::detect_installed_agent_dirs(home.path()),
+        expected
+    );
+    assert!(dir(".codex-abs/skills/routier/SKILL.md").is_file());
+    routier_cmd(&home)
+        .args(["skill", "check"])
+        .assert()
+        .success();
+
+    // `--agent all` targets all 7 supported agents (6 distinct here since `.claude` links to `.agents`).
+    routier_cmd(&home)
+        .args(["skill", "install", "--agent", "all"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("installed ->").count(6))
+        .stdout(predicate::str::contains(
+            ".codeium/windsurf/skills/routier/SKILL.md",
+        ));
+
+    // Fresh home with zero symlinks installs all 7 distinct targets.
+    let plain = TempDir::new().unwrap();
+    routier_cmd(&plain)
+        .args(["skill", "install", "--agent", "all"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("installed ->").count(7));
+
+    // Dangling symlink pointing to not-yet-created `.agents/skills/routier` still deduplicates,
+    // and installing directly into it creates the resolved destination cleanly.
+    let dangling = TempDir::new().unwrap();
+    fs::create_dir_all(dangling.path().join(".claude/skills")).unwrap();
+    symlink(
+        "../../.agents/skills/routier",
+        dangling.path().join(".claude/skills/routier"),
+    )
+    .unwrap();
+    routier_cmd(&dangling)
+        .args(["skill", "install"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains(".claude/skills/routier").not());
+    assert!(
+        dangling
+            .path()
+            .join(".claude/skills/routier/SKILL.md")
+            .is_file()
+    );
+
+    // Symlink cycle in a profile terminates cleanly (bounded traversal) instead of hanging.
+    let cycle = TempDir::new().unwrap();
+    fs::create_dir_all(cycle.path().join(".codex-loop")).unwrap();
+    symlink(
+        "../.codex-loop/skills",
+        cycle.path().join(".codex-loop/skills"),
+    )
+    .unwrap();
+    routier_cmd(&cycle)
+        .args(["skill", "check"])
+        .assert()
+        .code(1);
+    routier_cmd(&cycle)
+        .args(["skill", "install"])
+        .assert()
+        .code(2);
+}
+
+#[cfg(unix)]
+#[test]
+fn tool_when_has_predicate_evaluates_after_probing_including_transitive_chains() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = TempDir::new().unwrap();
+    let bin = home.path().join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let marker = home.path().join("ran-dep-miss");
+    for name in [
+        "base-tool",
+        "dep-ok",
+        "dep-any-ok",
+        "dep-any-miss",
+        "dep-chain",
+    ] {
+        let p = bin.join(name);
+        fs::write(&p, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&p, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    // `dep-miss` touches a marker file if its version_cmd is ever spawned.
+    let dep_miss = bin.join("dep-miss");
+    fs::write(
+        &dep_miss,
+        format!("#!/bin/sh\ntouch \"{}\"\necho 1.0\n", marker.display()),
+    )
+    .unwrap();
+    fs::set_permissions(&dep_miss, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let cfg_dir = home.path().join("config");
+    fs::create_dir_all(&cfg_dir).unwrap();
+    fs::write(
+        cfg_dir.join("config.toml"),
+        format!(
+            "schema = 1\n\
+             packs = []\n\
+             extra_bin_dirs = [\"{}\"]\n\
+             [groups.tools]\n\
+             title = \"Tools\"\n\
+             [tools.base-tool]\n\
+             in = \"tools\"\n\
+             [tools.dep-ok]\n\
+             in = \"tools\"\n\
+             when = {{ has = [\"base-tool\"] }}\n\
+             [tools.dep-any-ok]\n\
+             in = \"tools\"\n\
+             when = {{ has_any = [\"absent-tool\", \"base-tool\"] }}\n\
+             [tools.dep-any-miss]\n\
+             in = \"tools\"\n\
+             when = {{ has_any = [\"absent-a\", \"absent-b\"] }}\n\
+             [tools.dep-miss]\n\
+             in = \"tools\"\n\
+             version_cmd = [\"--version\"]\n\
+             when = {{ has = [\"absent-tool\"] }}\n\
+             [tools.dep-chain]\n\
+             in = \"tools\"\n\
+             when = {{ has = [\"dep-miss\"] }}\n\
+             [doctor.empty-env]\n\
+             fact = \"env.ROUTIER_UNSET_ENV_TEST\"\n\
+             assert = {{ kind = \"eq\", value = \"\" }}\n",
+            bin.display()
+        ),
+    )
+    .unwrap();
+
+    routier_cmd(&home)
+        .args(["ls"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("base-tool"))
+        .stdout(predicate::str::contains("dep-ok"))
+        .stdout(predicate::str::contains("dep-any-ok"))
+        .stdout(predicate::str::contains("dep-any-miss").not())
+        .stdout(predicate::str::contains("dep-miss").not())
+        .stdout(predicate::str::contains("dep-chain").not());
+
+    // Pre-pruning prevented spawning `dep-miss`'s version_cmd altogether.
+    assert!(
+        !marker.exists(),
+        "unsatisfied `when.has` must not spawn version_cmd"
+    );
+
+    // Filtered catalog tools must NOT be resurrected by `has`.
+    routier_cmd(&home)
+        .args(["has", "dep-miss", "dep-chain", "dep-ok"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("dep-miss").and(predicate::str::contains(": no")))
+        .stdout(predicate::str::contains("dep-ok").and(predicate::str::contains(": yes")));
+
+    // Filtered tools remain eligible for the `extra` line (matching `when.os` behavior).
+    routier_cmd(&home)
+        .arg("--all")
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("extra").and(predicate::str::contains("dep-miss")));
+
+    // `env.X eq ""` passes when `X` is unset.
+    routier_cmd(&home)
+        .env_remove("ROUTIER_UNSET_ENV_TEST")
+        .args(["doctor"])
+        .assert()
+        .success();
+
+    // Contradictory bootstrap flags & --offline are rejected before running.
+    routier_cmd(&home)
+        .args(["bootstrap", "peer", "--all"])
+        .assert()
+        .code(2);
+    routier_cmd(&home)
+        .args(["bootstrap", "--all", "--ssh", "other"])
+        .assert()
+        .code(2);
+    routier_cmd(&home)
+        .args(["bootstrap", "--offline", "peer"])
+        .assert()
+        .code(2)
+        .stderr(predicate::str::contains("--offline"));
+}

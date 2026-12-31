@@ -22,23 +22,14 @@ struct Palette {
 
 impl Palette {
     fn new(styled: bool) -> Self {
-        if !styled {
-            return Self {
-                bold: Style::new(),
-                dim: Style::new(),
-                cyan: Style::new(),
-                green: Style::new(),
-                yellow: Style::new(),
-                red: Style::new(),
-            };
-        }
+        let on = |style: Style| if styled { style } else { Style::new() };
         Self {
-            bold: Style::new().bold(),
-            dim: Style::new().dimmed(),
-            cyan: AnsiColor::Cyan.on_default().bold(),
-            green: AnsiColor::Green.on_default(),
-            yellow: AnsiColor::Yellow.on_default(),
-            red: AnsiColor::Red.on_default(),
+            bold: on(Style::new().bold()),
+            dim: on(Style::new().dimmed()),
+            cyan: on(AnsiColor::Cyan.on_default().bold()),
+            green: on(AnsiColor::Green.on_default()),
+            yellow: on(AnsiColor::Yellow.on_default()),
+            red: on(AnsiColor::Red.on_default()),
         }
     }
 }
@@ -72,7 +63,13 @@ pub fn build_guide_tasks(
 
 /// Render `routier pick` output.
 pub fn render_pick(report: &PickReport, styled: bool) -> String {
-    let p = Palette::new(styled);
+    let Palette {
+        bold,
+        dim,
+        green,
+        red,
+        ..
+    } = Palette::new(styled);
     let mut out = String::new();
     let header = report.intent.as_deref().unwrap_or("general");
 
@@ -80,8 +77,8 @@ pub fn render_pick(report: &PickReport, styled: bool) -> String {
         let local = if w.is_local { " [local]" } else { "" };
         let _ = writeln!(
             out,
-            "{}pick [{header}]:{:#} {}{}{:#} ({}){local}",
-            p.bold, p.bold, p.green, w.host, p.green, w.role
+            "{bold}pick [{header}]:{bold:#} {green}{}{green:#} ({}){local}",
+            w.host, w.role
         );
         let _ = writeln!(out, "  why:    {}", w.reasons.join(" | "));
         if let Some(hint) = &w.exec_hint {
@@ -92,24 +89,17 @@ pub fn render_pick(report: &PickReport, styled: bool) -> String {
                 .iter()
                 .map(|c| format!("{} ({})", c.host, c.reasons.join(", ")))
                 .collect();
-            let _ = writeln!(out, "  {}other:  {}{:#}", p.dim, alts.join(" | "), p.dim);
+            let _ = writeln!(out, "  {dim}other:  {}{dim:#}", alts.join(" | "));
         }
     } else {
         let _ = writeln!(
             out,
-            "{}pick [{header}]: no eligible host matched all constraints{:#}",
-            p.red, p.red
+            "{red}pick [{header}]: no eligible host matched all constraints{red:#}"
         );
     }
     for rej in &report.rejected {
-        let _ = writeln!(
-            out,
-            "  {}skip:   {} — {}{:#}",
-            p.dim,
-            rej.host,
-            rej.reasons.join("; "),
-            p.dim
-        );
+        let (host, why) = (&rej.host, rej.reasons.join("; "));
+        let _ = writeln!(out, "  {dim}skip:   {host} — {why}{dim:#}");
     }
     out
 }
@@ -122,31 +112,30 @@ pub fn render_guide(
     tasks: &IndexMap<String, PickReport>,
     styled: bool,
 ) -> String {
-    let p = Palette::new(styled);
+    let Palette {
+        bold,
+        dim,
+        cyan,
+        green,
+        yellow,
+        red,
+    } = Palette::new(styled);
     let mut out = String::new();
-    let _ = writeln!(out, "{}== Fleet Hosts =={:#}", p.cyan, p.cyan);
+    let _ = writeln!(out, "{cyan}== Fleet Hosts =={cyan:#}");
 
     for h in hosts {
         let mark = if h.is_local { "*" } else { " " };
         let badge = match (h.online, &h.routier_version, h.received_at) {
-            (true, Some(v), _) => format!("{}up v{v}{:#}", p.green, p.green),
-            (true, None, _) => format!("{}up{:#}", p.green, p.green),
-            (false, _, Some(ts)) => {
-                format!("{}offline ({}){:#}", p.yellow, format_age(ts), p.yellow)
-            }
+            (true, Some(v), _) => format!("{green}up v{v}{green:#}"),
+            (true, None, _) => format!("{green}up{green:#}"),
+            (false, _, Some(ts)) => format!("{yellow}offline ({}){yellow:#}", format_age(ts)),
             (false, _, None) => {
                 let error = h.error.as_deref().unwrap_or("no cached facts");
-                format!("{}OFFLINE: {error}{:#}", p.red, p.red)
+                format!("{red}OFFLINE: {error}{red:#}")
             }
         };
-        let _ = writeln!(
-            out,
-            "{mark} {}{}{:#} — {} [{badge}]",
-            p.bold,
-            h.host,
-            p.bold,
-            h.role()
-        );
+        let (host, role) = (&h.host, h.role());
+        let _ = writeln!(out, "{mark} {bold}{host}{bold:#} — {role} [{badge}]");
 
         if let Some(f) = &h.facts {
             let (hw, live) = (&f.hw, &f.live);
@@ -174,32 +163,23 @@ pub fn render_guide(
             let _ = writeln!(out, "    use for: {}", hc.unique.join(" · "));
         }
         if !hc.avoid.is_empty() {
-            let _ = writeln!(
-                out,
-                "    {}avoid:{:#}   {}",
-                p.yellow,
-                p.yellow,
-                hc.avoid.join("; ")
-            );
+            let avoid = hc.avoid.join("; ");
+            let _ = writeln!(out, "    {yellow}avoid:{yellow:#}   {avoid}");
         }
         if let Some(hint) = &hc.exec_hint {
             let hint = hint.replace("{host}", &h.host);
-            let _ = writeln!(out, "    {}run via: {hint}{:#}", p.dim, p.dim);
+            let _ = writeln!(out, "    {dim}run via: {hint}{dim:#}");
         }
     }
 
-    let _ = writeln!(
-        out,
-        "\n{}== Tasks & Recommended Hosts =={:#}",
-        p.cyan, p.cyan
-    );
+    let _ = writeln!(out, "\n{cyan}== Tasks & Recommended Hosts =={cyan:#}");
     for (intent_id, intent) in &catalog.intents {
         let winner = tasks.get(intent_id).and_then(|r| r.winner.as_ref());
-        let (best, best_style) = winner.map_or(("none", p.dim), |w| (w.host.as_str(), p.green));
+        let (best, best_style) = winner.map_or(("none", dim), |w| (w.host.as_str(), green));
         let _ = writeln!(
             out,
-            "  {}{intent_id:<10}{:#} -> {}{best:<18}{:#} {}",
-            p.bold, p.bold, best_style, best_style, intent.title
+            "  {bold}{intent_id:<10}{bold:#} -> {best_style}{best:<18}{best_style:#} {}",
+            intent.title
         );
         let shown = winner
             .and_then(|w| hosts.iter().find(|h| h.host == w.host))
@@ -208,27 +188,18 @@ pub fn render_guide(
             let installed = intent.picks.keys().filter(|id| facts.has(id));
             let tools: Vec<&str> = installed.take(5).map(String::as_str).collect();
             if !tools.is_empty() {
-                let _ = writeln!(
-                    out,
-                    "             {}tools: {}{:#}",
-                    p.dim,
-                    tools.join(", "),
-                    p.dim
-                );
+                let tools = tools.join(", ");
+                let _ = writeln!(out, "             {dim}tools: {tools}{dim:#}");
             }
         }
         if let Some(note) = intent.notes.values().next() {
-            let _ = writeln!(
-                out,
-                "             {}! {}{:#}",
-                p.yellow, note.text, p.yellow
-            );
+            let text = &note.text;
+            let _ = writeln!(out, "             {yellow}! {text}{yellow:#}");
         }
     }
     let _ = writeln!(
         out,
-        "\n{}Tip: run `routier for <intent>` for exact commands, or `routier pick <intent> --need <tool>` for live host routing.{:#}",
-        p.dim, p.dim
+        "\n{dim}Tip: run `routier for <intent>` for exact commands, or `routier pick <intent> --need <tool>` for live host routing.{dim:#}"
     );
     out
 }

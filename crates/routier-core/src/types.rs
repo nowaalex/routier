@@ -1,11 +1,15 @@
+use std::borrow::Borrow;
+#[cfg(feature = "schema")]
+use std::borrow::Cow;
 use std::fmt;
+use std::ops::Deref;
 use std::sync::LazyLock;
 
 use regex_lite::Regex;
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 
 #[cfg(feature = "schema")]
-use schemars::JsonSchema;
+use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 
 /// Current supported configuration and pack schema version.
 pub const SCHEMA_VERSION: u32 = 1;
@@ -22,25 +26,23 @@ impl Serialize for SchemaV1 {
 
 impl<'de> Deserialize<'de> for SchemaV1 {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        let v = u32::deserialize(deserializer)?;
-        if v == SCHEMA_VERSION {
-            Ok(Self)
-        } else {
-            Err(de::Error::custom(format!(
+        match u32::deserialize(deserializer)? {
+            SCHEMA_VERSION => Ok(Self),
+            v => Err(de::Error::custom(format!(
                 "unsupported schema version {v} (expected {SCHEMA_VERSION})"
-            )))
+            ))),
         }
     }
 }
 
 #[cfg(feature = "schema")]
 impl JsonSchema for SchemaV1 {
-    fn schema_name() -> std::borrow::Cow<'static, str> {
+    fn schema_name() -> Cow<'static, str> {
         "SchemaV1".into()
     }
 
-    fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-        schemars::json_schema!({
+    fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+        json_schema!({
             "type": "integer",
             "const": 1,
             "description": "Routier schema version (must be 1)."
@@ -58,12 +60,6 @@ pub enum OsKind {
     Windows,
 }
 
-impl fmt::Display for OsKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
-}
-
 /// Supported CPU architectures for closed-vocabulary predicates.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[cfg_attr(feature = "schema", derive(JsonSchema))]
@@ -75,12 +71,6 @@ pub enum ArchKind {
     Arm,
     X86,
     Riscv64,
-}
-
-impl fmt::Display for ArchKind {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
 }
 
 /// Closed enum of every audited built-in version & identity probe recipe.
@@ -147,14 +137,21 @@ pub enum BuiltinProbeId {
     Yq,
 }
 
-impl fmt::Display for BuiltinProbeId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        self.serialize(f)
-    }
+/// `Display` prints exactly the serialized (TOML/JSON) name.
+macro_rules! display_as_serialized {
+    ($($name:ident),*) => {$(
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                self.serialize(f)
+            }
+        }
+    )*};
 }
 
-macro_rules! validated_string_newtype {
-    ($name:ident, $pattern:expr, $desc:expr) => {
+display_as_serialized!(OsKind, ArchKind, BuiltinProbeId);
+
+macro_rules! validated_string_newtypes {
+    ($($name:ident => $pattern:expr, $desc:expr;)+) => {$(
         #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
         #[serde(transparent)]
         pub struct $name(String);
@@ -169,9 +166,8 @@ macro_rules! validated_string_newtype {
                     Ok(Self(s))
                 } else {
                     Err(format!(
-                        "invalid {} '{}': must match {}",
+                        "invalid {} '{s}': must match {}",
                         stringify!($name),
-                        s,
                         Self::PATTERN
                     ))
                 }
@@ -182,14 +178,14 @@ macro_rules! validated_string_newtype {
             }
         }
 
-        impl std::ops::Deref for $name {
+        impl Deref for $name {
             type Target = str;
             fn deref(&self) -> &Self::Target {
                 &self.0
             }
         }
 
-        impl std::borrow::Borrow<str> for $name {
+        impl Borrow<str> for $name {
             fn borrow(&self) -> &str {
                 &self.0
             }
@@ -203,54 +199,114 @@ macro_rules! validated_string_newtype {
 
         impl<'de> Deserialize<'de> for $name {
             fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-                let s = String::deserialize(deserializer)?;
-                Self::parse(s).map_err(de::Error::custom)
+                Self::parse(String::deserialize(deserializer)?).map_err(de::Error::custom)
             }
         }
 
         #[cfg(feature = "schema")]
         impl JsonSchema for $name {
-            fn schema_name() -> std::borrow::Cow<'static, str> {
+            fn schema_name() -> Cow<'static, str> {
                 stringify!($name).into()
             }
 
-            fn json_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
-                schemars::json_schema!({
+            fn json_schema(_gen: &mut SchemaGenerator) -> Schema {
+                json_schema!({
                     "type": "string",
                     "pattern": Self::PATTERN,
                     "description": $desc
                 })
             }
         }
-    };
+    )+};
 }
 
-validated_string_newtype!(
-    PackId,
-    r"^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9._-]*$",
-    "Namespaced pack identifier (e.g. `std/rust` or `alice/rust-perf`)."
-);
+validated_string_newtypes! {
+    PackId =>
+        r"^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9._-]*$",
+        "Namespaced pack identifier (e.g. `std/rust` or `alice/rust-perf`).";
+    EntityId =>
+        r"^[a-z0-9][a-z0-9._-]*$",
+        "Lowercase stable identifier for a group, tool, intent, view, note, probe, or rule.";
+    BinName =>
+        r"^[A-Za-z0-9][A-Za-z0-9._+-]*$",
+        "Executable filename without path separators or shell metacharacters.";
+    HostId =>
+        r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
+        "Host identifier (cannot begin with `-` or contain whitespace).";
+    FactKey =>
+        r"^(?:tool\.[a-z0-9][a-z0-9._-]*\.(?:version|present)|probe\.[a-z0-9][a-z0-9._-]*|sysctl\.[a-z0-9_]+(?:\.[a-z0-9_-]+)*|env\.[A-Za-z_][A-Za-z0-9_]*|hw\.(?:os|arch|threads|mem_gib))$",
+        "Typed doctor fact key (`tool.<id>.version`, `tool.<id>.present`, `probe.<id>`, `sysctl.<key>`, `env.<VAR>`, `hw.<os|arch|threads|mem_gib>`).";
+}
 
-validated_string_newtype!(
-    EntityId,
-    r"^[a-z0-9][a-z0-9._-]*$",
-    "Lowercase stable identifier for a group, tool, intent, view, note, probe, or rule."
-);
+/// Hardware fact selector inside a `FactKey` (`hw.<os|arch|threads|mem_gib>`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HwFact {
+    Os,
+    Arch,
+    Threads,
+    MemGib,
+}
 
-validated_string_newtype!(
-    BinName,
-    r"^[A-Za-z0-9][A-Za-z0-9._+-]*$",
-    "Executable filename without path separators or shell metacharacters."
-);
+/// Structured view of a `FactKey`, parsed once instead of repeated prefix slicing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FactRef<'a> {
+    ToolVersion(&'a str),
+    ToolPresent(&'a str),
+    Probe(&'a str),
+    Sysctl(&'a str),
+    Env(&'a str),
+    Hw(HwFact),
+}
 
-validated_string_newtype!(
-    HostId,
-    r"^[A-Za-z0-9][A-Za-z0-9._-]*$",
-    "Host identifier (cannot begin with `-` or contain whitespace)."
-);
+impl<'a> FactRef<'a> {
+    pub(crate) fn parse(raw: &'a str) -> Option<Self> {
+        let (kind, key) = raw.split_once('.')?;
+        if key.is_empty() {
+            return None;
+        }
+        Some(match kind {
+            "probe" => Self::Probe(key),
+            "sysctl" => Self::Sysctl(key),
+            "env" => Self::Env(key),
+            "hw" => Self::Hw(match key {
+                "os" => HwFact::Os,
+                "arch" => HwFact::Arch,
+                "threads" => HwFact::Threads,
+                "mem_gib" => HwFact::MemGib,
+                _ => return None,
+            }),
+            "tool" => match key.rsplit_once('.')? {
+                (id, "version") if !id.is_empty() => Self::ToolVersion(id),
+                (id, "present") if !id.is_empty() => Self::ToolPresent(id),
+                _ => return None,
+            },
+            _ => return None,
+        })
+    }
+}
 
-validated_string_newtype!(
-    FactKey,
-    r"^(?:tool\.[a-z0-9][a-z0-9._-]*\.(?:version|present)|probe\.[a-z0-9][a-z0-9._-]*|sysctl\.[a-z0-9_]+(?:\.[a-z0-9_-]+)*|env\.[A-Za-z_][A-Za-z0-9_]*|hw\.(?:os|arch|threads|mem_gib))$",
-    "Typed doctor fact key (`tool.<id>.version`, `tool.<id>.present`, `probe.<id>`, `sysctl.<key>`, `env.<VAR>`, `hw.<os|arch|threads|mem_gib>`)."
-);
+impl FactKey {
+    pub fn parsed(&self) -> Option<FactRef<'_>> {
+        FactRef::parse(self)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FactRef;
+
+    #[test]
+    fn fact_ref_parse_rejects_malformed_inputs() {
+        for invalid in [
+            "",
+            "probe.",
+            "env.",
+            "sysctl.",
+            "tool..version",
+            "tool..present",
+            "hw.bogus",
+        ] {
+            assert_eq!(FactRef::parse(invalid), None, "should reject {invalid:?}");
+        }
+    }
+}

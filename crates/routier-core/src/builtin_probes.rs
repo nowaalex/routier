@@ -25,79 +25,59 @@ pub enum ProbeParseOutcome {
 
 impl BuiltinProbeRecipe {
     pub fn parse_output(&self, raw: &str) -> ProbeParseOutcome {
-        let trimmed = raw.trim();
+        let text = raw.trim();
         if self.id == Yq {
-            if trimmed.to_ascii_lowercase().contains("mikefarah") {
-                let ver = Regex::new(r"(?i)\bversion\s+v?(\S+)")
-                    .ok()
-                    .and_then(|re| re.captures(trimmed))
-                    .and_then(|c| c.get(1))
-                    .map(|m| m.as_str());
-                let label = match ver {
-                    Some(v) if v.starts_with(|c: char| c.is_ascii_digit()) => {
-                        format!("{v} (mikefarah/go)")
-                    }
-                    _ => "mikefarah/go".to_owned(),
-                };
-                return ProbeParseOutcome::Verified(Some(label));
-            }
-            let Some(ver) = Regex::new(r"^yq[ \t]+(\d+\.\d+\S*)")
-                .ok()
-                .and_then(|re| re.captures(trimmed))
-                .and_then(|c| c.get(1))
-            else {
-                return ProbeParseOutcome::IdentityMismatch;
-            };
-            return ProbeParseOutcome::Verified(Some(format!("{} (python-jq)", ver.as_str())));
+            return parse_yq(text);
         }
-        let Some(caps) = Regex::new(self.pattern)
-            .ok()
-            .and_then(|re| re.captures(trimmed))
-        else {
-            return ProbeParseOutcome::IdentityMismatch;
-        };
-        ProbeParseOutcome::Verified(caps.get(1).map(|m| m.as_str().to_owned()))
+        match Regex::new(self.pattern).map(|re| re.captures(text)) {
+            Ok(Some(caps)) => {
+                ProbeParseOutcome::Verified(caps.get(1).map(|m| m.as_str().to_owned()))
+            }
+            _ => ProbeParseOutcome::IdentityMismatch,
+        }
     }
+}
+
+/// Two unrelated programs are called `yq`; label the version with the flavor.
+fn parse_yq(text: &str) -> ProbeParseOutcome {
+    let version = |pattern| Some(Regex::new(pattern).ok()?.captures(text)?.get(1)?.as_str());
+    let label = if text.to_ascii_lowercase().contains("mikefarah") {
+        let ver = version(r"(?i)\bversion\s+v?(\d\S*)");
+        ver.map_or_else(
+            || "mikefarah/go".to_owned(),
+            |v| format!("{v} (mikefarah/go)"),
+        )
+    } else if let Some(v) = version(r"^yq[ \t]+(\d+\.\d+\S*)") {
+        format!("{v} (python-jq)")
+    } else {
+        return ProbeParseOutcome::IdentityMismatch;
+    };
+    ProbeParseOutcome::Verified(Some(label))
 }
 
 /// First line of free-form `--version` output without its `<name>` / `version` prefix or trailing notes.
 pub fn short_version(raw: &str, name: &str) -> Option<String> {
-    let mut s = raw
-        .trim()
-        .lines()
-        .next()?
-        .split(" Copyright")
-        .next()?
-        .trim();
+    let line = raw.trim().lines().next()?;
+    let mut s = line.split(" Copyright").next()?.trim();
     let stem = name
         .strip_suffix(".exe")
-        .or_else(|| name.strip_suffix(".EXE"))
-        .unwrap_or(name);
-    if !stem.is_empty()
-        && s.len() >= stem.len()
-        && s.is_char_boundary(stem.len())
-        && s[..stem.len()].eq_ignore_ascii_case(stem)
-    {
-        let rest = &s[stem.len()..];
-        if rest.is_empty() || rest.starts_with(char::is_whitespace) {
-            s = rest.trim_start();
-            // Skip a leading parenthetical package tag like `grep (GNU grep) 3.12`.
-            if let Some(after_open) = s.strip_prefix('(')
-                && let Some((_, after_close)) = after_open.split_once(')')
-            {
-                s = after_close.trim_start();
-            }
-        }
+        .or_else(|| name.strip_suffix(".EXE"));
+    let stem = stem.unwrap_or(name);
+    if let Some(rest) = strip_word(s, stem) {
+        // Skip a leading parenthetical package tag like `grep (GNU grep) 3.12`.
+        let tagged = rest.strip_prefix('(').and_then(|r| r.split_once(')'));
+        s = tagged.map_or(rest, |(_, after)| after.trim_start());
     }
     s = s.split(" (").next()?.trim();
-    if s.len() >= 8
-        && s.is_char_boundary(8)
-        && s[..7].eq_ignore_ascii_case("version")
-        && s.as_bytes()[7].is_ascii_whitespace()
-    {
-        s = s[8..].trim_start();
-    }
+    s = strip_word(s, "version").unwrap_or(s);
     (!s.is_empty()).then(|| s.chars().take(40).collect())
+}
+
+/// `s` without a leading whole `word` (ASCII case-insensitive) and the whitespace after it.
+fn strip_word<'a>(s: &'a str, word: &str) -> Option<&'a str> {
+    let (head, rest) = s.split_at_checked(word.len())?;
+    let whole = rest.is_empty() || rest.starts_with(char::is_whitespace);
+    (whole && !word.is_empty() && head.eq_ignore_ascii_case(word)).then(|| rest.trim_start())
 }
 
 const fn p(

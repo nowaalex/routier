@@ -17,6 +17,9 @@ coredumpctl = { in = "debug", when = { os = ["linux"] } }
 strace      = { in = "debug", when = { os = ["linux"] } }
 bpftrace    = { in = "debug", when = { os = ["linux"] } }
 mitmproxy   = { in = "debug" }
+rust-gdb    = { in = "debug", when = { has = ["gdb"] } }
+rust-lldb   = { in = "debug", when = { has = ["lldb"] } }
+execsnoop   = { in = "debug", bin = ["execsnoop", "execsnoop-bpfcc", "execsnoop-libbpf", "bpf-execsnoop"], when = { os = ["linux"] } }
 
 [intents.debug]
 title = "Native debugging, coredumps, syscall/eBPF tracing, and HTTP inspection"
@@ -27,5 +30,8 @@ gdb         = { for = "interactive native debugging", run = ["gdb --args <bin> <
 lldb        = { for = "LLVM native debugger", run = ["lldb -- <bin> <args>"] }
 coredumpctl = { for = "post-mortem crash backtraces", run = ["coredumpctl debug"], when = { os = ["linux"] } }
 strace      = { for = "syscall, file, and network tracing without rebuilds", run = ["strace -f -e trace=file,network <bin>"], when = { os = ["linux"] } }
-bpftrace    = { for = "kernel and userspace eBPF dynamic tracing", run = ["bpftrace -e '<probe>'"], when = { os = ["linux"] } }
+bpftrace    = { for = "kernel and userspace eBPF dynamic tracing (needs root)", run = ["sudo bpftrace -e '<probe>'"], when = { os = ["linux"] } }
 mitmproxy   = { for = "intercept and inspect HTTP/HTTPS traffic", run = ["mitmproxy"] }
+rust-gdb    = { for = "GDB with Rust pretty-printers: break on panic/crash, print backtrace", run = ["rust-gdb -batch -ex 'break core::panicking::panic_fmt' -ex run -ex bt --args <bin> <args>"], when = { has = ["gdb"] } }
+rust-lldb   = { for = "LLDB with Rust formatters: break on panic/crash, print backtrace", run = ["rust-lldb --batch -o 'b rust_panic' -o run -o bt -k bt -- <bin> <args>"], when = { has = ["lldb"] } }
+execsnoop   = { for = "trace every new process system-wide for 10s (needs root)", run = ["sudo timeout -s INT 10 {bin}"], when = { os = ["linux"] } }

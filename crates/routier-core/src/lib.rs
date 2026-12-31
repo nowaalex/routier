@@ -21,15 +21,6 @@ use thiserror::Error;
 /// Top-level error type for pure core operations.
 #[derive(Debug, Error)]
 pub enum CoreError {
-    #[error("unsupported schema version {found} (expected {expected})")]
-    UnsupportedSchema { found: u32, expected: u32 },
-
-    #[error("failed to parse TOML from {source_name}: {message}")]
-    TomlParse {
-        source_name: String,
-        message: String,
-    },
-
     #[error("invalid wire frame: {0}")]
     Wire(String),
 

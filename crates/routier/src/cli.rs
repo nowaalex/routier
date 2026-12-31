@@ -1,32 +1,33 @@
 use std::collections::BTreeMap;
 use std::error::Error;
+use std::fmt::Write as _;
 use std::fs;
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 use clap_complete::Shell;
 use indexmap::IndexMap;
 use serde::Serialize;
 
 use routier_core::doctor::evaluate_doctor;
-use routier_core::facts::{GpuInfo, HostFacts, ToolObservation};
-use routier_core::intent::{evaluate_intent, resolve_intent};
-use routier_core::merge::LoadedPackInfo;
+use routier_core::facts::{GpuInfo, HostFacts};
+use routier_core::intent::{evaluate_intent, query_words, resolve_intent};
 use routier_core::model::{DoctorAssert, GpuFilter, HostConfig, PackFile, PickSortKey, RepoConfig};
 use routier_core::pick::{PickReport, PickRequest, evaluate_pick};
 use routier_core::snapshot::HostSnapshot;
-use routier_core::types::{EntityId, SCHEMA_VERSION};
+use routier_core::types::{EntityId, FactRef, SCHEMA_VERSION};
 use routier_core::validate::{LeakScanContext, validate_pack};
 use routier_core::wire::{
     MAX_RPC_REQUEST_BYTES, PROTOCOL_VERSION, RpcOp, RpcRequest, RpcResponse, RpcToolSpec,
     encode_response,
 };
 
-use crate::bootstrap::{BootstrapOptions, run_bootstrap, run_bootstrap_all};
+use crate::bootstrap::{BootstrapArgs, run_bootstrap};
 use crate::builtins::all_builtin_packs;
 use crate::config::{LoadedEnv, load_environment};
 use crate::guide::{build_guide_tasks, render_guide, render_pick};
+use crate::probe::path_index::PathIndex;
 use crate::probe::{
     ProbeOptions, check_specific_tools, collect_local_facts, doctor_keys, hash_env_value,
 };
@@ -36,7 +37,7 @@ use crate::render::{
 };
 use crate::setup::{ConfigCmd, run_config, run_setup};
 use crate::skill::{generate_skill_md, install_skill, print_skill_check};
-use crate::ssh::{FetchOptions, fetch_fleet, load_cached_peers, resolve_local_host_key};
+use crate::ssh::{fetch_fleet, load_cached_peers, resolve_local_host_key};
 use crate::trust::TrustStore;
 
 type CliRes<T = i32> = Result<T, Box<dyn Error>>;
@@ -84,22 +85,7 @@ pub enum Commands {
         full: bool,
     },
     /// Pick best host for a tool or task (e.g. `pick docker`, `pick --gpu discrete`, `pick --need cargo`)
-    Pick {
-        #[arg(num_args = 0..)]
-        intent: Vec<String>,
-        #[arg(long, value_delimiter = ',')]
-        need: Vec<String>,
-        #[arg(long, value_delimiter = ',')]
-        tag: Vec<String>,
-        #[arg(long)]
-        gpu: Option<String>,
-        #[arg(long)]
-        ac: bool,
-        #[arg(long)]
-        min_threads: Option<usize>,
-        #[arg(long)]
-        prefer: Option<String>,
-    },
+    Pick(PickArgs),
     /// Check live availability and versions of tools across hosts
     Has {
         #[arg(required = true)]
@@ -146,23 +132,7 @@ pub enum Commands {
     },
     /// Install or upgrade `routier` on SSH peer(s) and register them in config
     #[command(visible_alias = "upgrade")]
-    Bootstrap {
-        host: Option<String>,
-        #[arg(long)]
-        all: bool,
-        #[arg(long)]
-        ssh: Option<String>,
-        #[arg(long)]
-        bin: Option<String>,
-        /// Also sync `config.toml`, local packs, and agent skills
-        #[arg(long)]
-        copy_config: bool,
-        /// Also refresh agent skills on the peer
-        #[arg(long)]
-        sync_skills: bool,
-        #[arg(long)]
-        force: bool,
-    },
+    Bootstrap(BootstrapArgs),
     /// Show config cheat sheet (`example`), validate (`check`), or print `path`
     Config {
         #[command(subcommand)]
@@ -181,6 +151,24 @@ pub enum Commands {
     Rpc,
 }
 
+#[derive(Debug, Args)]
+pub struct PickArgs {
+    #[arg(num_args = 0..)]
+    intent: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    need: Vec<String>,
+    #[arg(long, value_delimiter = ',')]
+    tag: Vec<String>,
+    #[arg(long, value_parser = parse_gpu_filter)]
+    gpu: Option<GpuFilter>,
+    #[arg(long)]
+    ac: bool,
+    #[arg(long)]
+    min_threads: Option<usize>,
+    #[arg(long, value_parser = parse_prefer_key)]
+    prefer: Option<PickSortKey>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum PackCmd {
     List,
@@ -190,20 +178,24 @@ pub enum PackCmd {
     },
 }
 
+#[derive(Debug, Args)]
+pub struct SkillTargetArgs {
+    #[arg(long, default_value = "auto")]
+    agent: String,
+    #[arg(long)]
+    dir: Option<PathBuf>,
+}
+
 #[derive(Debug, Subcommand)]
 pub enum SkillCmd {
     Print,
     Check {
-        #[arg(long, default_value = "auto")]
-        agent: String,
-        #[arg(long)]
-        dir: Option<PathBuf>,
+        #[command(flatten)]
+        target: SkillTargetArgs,
     },
     Install {
-        #[arg(long, default_value = "auto")]
-        agent: String,
-        #[arg(long)]
-        dir: Option<PathBuf>,
+        #[command(flatten)]
+        target: SkillTargetArgs,
         #[arg(long)]
         check: bool,
         #[arg(long)]
@@ -303,66 +295,39 @@ fn execute(mut cli: Cli) -> CliRes {
             let target = path.unwrap_or_else(|| root.join(".routier.toml"));
             cmd_trust(&env.paths.trust_file, &target, revoke, list)?;
         }
-        Some(Commands::Bootstrap {
-            host,
-            all,
-            ssh,
-            bin,
-            copy_config,
-            sync_skills,
-            force,
-        }) => {
-            let opts = BootstrapOptions {
-                ssh_override: ssh,
-                bin_override: bin,
-                copy_config,
-                sync_skills,
-                force,
-            };
-            return Ok(match host {
-                _ if all => run_bootstrap_all(&opts, &env.user, &env.paths)?,
-                Some(h) => run_bootstrap(&h, &opts, &env.user, &env.paths)?,
-                None => return Err("specify `<host>` or `--all`".into()),
-            });
+        Some(Commands::Bootstrap(args)) => {
+            if cli.offline {
+                return Err("cannot run bootstrap in --offline mode".into());
+            }
+            return Ok(run_bootstrap(&args, &env.user, &env.paths)?);
         }
         Some(Commands::Skill { action }) => return cmd_skill(&env, action),
         Some(Commands::For { intent }) => cmd_for(&env, &cli, intent.join(" ").trim())?,
         Some(Commands::Guide { full }) => {
             let hosts = collect_fleet(&env, &cli, &[], false);
             let tasks = build_guide_tasks(&env.catalog, &env.user, &hosts, cli.offline);
-            if cli.json {
-                write_json(&GuideJson {
-                    hosts: hosts.iter().map(|h| summarize_host(h, full)).collect(),
-                    tasks,
-                })?;
-            } else {
-                write_out(&render_guide(
+            let payload = GuideJson {
+                hosts: hosts.iter().map(|h| summarize_host(h, full)).collect(),
+                tasks,
+            };
+            emit(cli.json, &payload, || {
+                render_guide(
                     &env.catalog,
                     &env.user,
                     &hosts,
-                    &tasks,
+                    &payload.tasks,
                     stdout_styled(),
-                ))?;
-            }
+                )
+            })?;
         }
-        Some(Commands::Pick {
-            intent,
-            need,
-            tag,
-            gpu,
-            ac,
-            min_threads,
-            prefer,
-        }) => {
-            let mut req = resolve_pick_query(&env, intent.join(" ").trim())?;
-            req.require_tools.extend(need);
-            req.require_tags.extend(tag);
-            if let Some(g) = gpu.as_deref() {
-                req.require_gpu = Some(parse_gpu_filter(g)?);
-            }
-            req.require_ac |= ac;
-            req.min_threads = min_threads;
-            req.prefer_override = prefer.as_deref().map(parse_prefer_key).transpose()?;
+        Some(Commands::Pick(args)) => {
+            let mut req = resolve_pick_query(&env, args.intent.join(" ").trim())?;
+            req.require_tools.extend(args.need);
+            req.require_tags.extend(args.tag);
+            req.require_gpu = args.gpu.or(req.require_gpu);
+            req.require_ac = args.ac;
+            req.min_threads = args.min_threads;
+            req.prefer_override = args.prefer;
             req.allow_offline = cli.offline;
             let hosts = collect_fleet(&env, &cli, &[], false);
             let rule = req.intent.as_deref().and_then(|i| env.user.pick.get(i));
@@ -371,13 +336,13 @@ fn execute(mut cli: Cli) -> CliRes {
             return Ok(i32::from(report.winner.is_none()));
         }
         Some(Commands::Ls { group, .. }) => {
-            let facts = probe_local(&env, cli.fresh);
+            let (facts, _) = probe_local(&env, cli.fresh);
             emit(cli.json, &facts, || {
                 render_tree_view(&env.catalog, &facts, group.as_deref())
             })?;
         }
         Some(Commands::Why { tool }) => {
-            let facts = probe_local(&env, cli.fresh);
+            let (facts, _) = probe_local(&env, cli.fresh);
             let canon = env.catalog.resolve_tool_id(&tool);
             let payload = WhyJson {
                 query: &tool,
@@ -389,14 +354,15 @@ fn execute(mut cli: Cli) -> CliRes {
         }
         Some(Commands::Has { tools }) => {
             let hosts = collect_fleet(&env, &cli, &tools, false);
-            let matrix: IndexMap<&str, IndexMap<&str, Option<&ToolObservation>>> = tools
+            let matrix: IndexMap<_, IndexMap<_, _>> = tools
                 .iter()
                 .map(|raw| {
                     let canon = env.catalog.resolve_tool_id(raw);
                     let row = hosts
                         .iter()
-                        .map(|h| (h.host.as_str(), observed(h, raw, canon)));
-                    (raw.as_str(), row.collect())
+                        .map(|h| (h.host.as_str(), observed(h, raw, canon)))
+                        .collect();
+                    (raw.as_str(), row)
                 })
                 .collect();
             emit(cli.json, &matrix, || {
@@ -405,7 +371,7 @@ fn execute(mut cli: Cli) -> CliRes {
         }
         Some(Commands::Hosts { full }) => {
             let hosts = collect_fleet(&env, &cli, &[], false);
-            let summary: IndexMap<&str, HostSummaryJson<'_>> = hosts
+            let summary: IndexMap<_, _> = hosts
                 .iter()
                 .map(|h| (h.host.as_str(), summarize_host(h, full)))
                 .collect();
@@ -413,7 +379,7 @@ fn execute(mut cli: Cli) -> CliRes {
         }
         Some(Commands::Doctor) => return cmd_doctor(&env, cli),
         None => {
-            let facts = probe_local(&env, cli.fresh);
+            let (facts, _) = probe_local(&env, cli.fresh);
             let local = resolve_local_host_key(&env.user, &facts.host);
             let piped_default = env.user.default_view.is_none() && !io::stdout().is_terminal();
             let view = cli.view.as_deref().or(piped_default.then_some("agent"));
@@ -434,12 +400,12 @@ fn execute(mut cli: Cli) -> CliRes {
     Ok(0)
 }
 
-fn probe_local(env: &LoadedEnv, fresh: bool) -> HostFacts {
+fn probe_local(env: &LoadedEnv, fresh: bool) -> (HostFacts, PathIndex) {
     let opts = ProbeOptions {
         fresh,
         ..ProbeOptions::default()
     };
-    collect_local_facts(env, &opts).0
+    collect_local_facts(env, &opts)
 }
 
 /// Live snapshots of the whole configured fleet, plus ad-hoc checks of `tools`.
@@ -449,28 +415,31 @@ fn collect_fleet(
     tools: &[String],
     include_doctor_keys: bool,
 ) -> Vec<HostSnapshot> {
-    let opts = ProbeOptions {
-        fresh: cli.fresh,
-        ..ProbeOptions::default()
-    };
-    let (facts, index) = collect_local_facts(env, &opts);
+    let (facts, index) = probe_local(env, cli.fresh);
     let extra_tools = rpc_extra_tools(env);
     let which = check_specific_tools(tools, &extra_tools, &env.catalog, &facts, &index);
     let (sysctls, env_vars) = if include_doctor_keys {
-        let (s, e) = doctor_keys(&env.user);
-        (s.into_iter().collect(), e.into_iter().collect())
+        doctor_keys(&env.user)
     } else {
-        (Vec::new(), Vec::new())
+        Default::default()
     };
-    let opts = FetchOptions {
+    // Request template; `query_remote_ssh` stamps a per-host `id` before sending.
+    let request = RpcRequest {
+        protocol: PROTOCOL_VERSION,
+        id: String::new(),
+        op: if tools.is_empty() {
+            RpcOp::Facts
+        } else {
+            RpcOp::Has
+        },
         fresh: cli.fresh,
-        offline: cli.offline,
         tools: tools.to_vec(),
         extra_tools,
-        sysctls,
-        env_vars,
+        sysctls: sysctls.into_iter().collect(),
+        env_vars: env_vars.into_iter().collect(),
     };
-    fetch_fleet(&env.user, facts, which, &env.paths.cache(), &opts)
+    let cache = env.paths.cache();
+    fetch_fleet(&env.user, facts, which, &cache, &request, cli.offline)
 }
 
 fn rpc_extra_tools(env: &LoadedEnv) -> Vec<RpcToolSpec> {
@@ -478,7 +447,6 @@ fn rpc_extra_tools(env: &LoadedEnv) -> Vec<RpcToolSpec> {
         .tools
         .keys()
         .filter_map(|id| env.catalog.tools.get(id.as_str()))
-        .filter(|t| !t.defined_in_builtin)
         .map(|t| RpcToolSpec {
             id: t.id.clone(),
             bins: t.bins.clone(),
@@ -526,9 +494,7 @@ fn resolve_pick_query(env: &LoadedEnv, raw: &str) -> CliRes<PickRequest> {
         req.require_tools.push(canon.to_owned());
         return Ok(req);
     }
-    let toks: Vec<&str> = lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
-        .collect();
+    let toks: Vec<&str> = query_words(&lower).collect();
     if toks.iter().any(|t| matches!(*t, "gpu" | "dgpu")) {
         let discrete = toks
             .iter()
@@ -548,12 +514,17 @@ fn resolve_pick_query(env: &LoadedEnv, raw: &str) -> CliRes<PickRequest> {
             .any(|h| h.tags.iter().any(|t| t.eq_ignore_ascii_case(tok)))
     };
     if toks.len() > 1 || has_tag(&lower) {
+        let push_unique = |vec: &mut Vec<String>, val: &str| {
+            if !vec.iter().any(|x| x == val) {
+                vec.push(val.to_owned());
+            }
+        };
         for tok in toks.into_iter().filter(|t| t.len() >= 2) {
             let ct = env.catalog.resolve_tool_id(tok);
-            if env.catalog.tools.contains_key(ct) && !req.require_tools.iter().any(|t| t == ct) {
-                req.require_tools.push(ct.to_owned());
-            } else if has_tag(tok) && !req.require_tags.iter().any(|t| t == tok) {
-                req.require_tags.push(tok.to_owned());
+            if env.catalog.tools.contains_key(ct) {
+                push_unique(&mut req.require_tools, ct);
+            } else if has_tag(tok) {
+                push_unique(&mut req.require_tags, tok);
             }
         }
         if !req.require_tools.is_empty() || !req.require_tags.is_empty() {
@@ -568,15 +539,15 @@ fn resolve_pick_query(env: &LoadedEnv, raw: &str) -> CliRes<PickRequest> {
     Ok(req)
 }
 
-fn parse_gpu_filter(raw: &str) -> CliRes<GpuFilter> {
+fn parse_gpu_filter(raw: &str) -> Result<GpuFilter, &'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "any" => Ok(GpuFilter::Any),
         "discrete" | "dgpu" | "dedicated" => Ok(GpuFilter::Discrete),
-        other => Err(format!("unknown --gpu '{other}' (expected: any, discrete)").into()),
+        _ => Err("expected: any, discrete"),
     }
 }
 
-fn parse_prefer_key(raw: &str) -> CliRes<PickSortKey> {
+fn parse_prefer_key(raw: &str) -> Result<PickSortKey, &'static str> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "tags" | "prefer-tags" => Ok(PickSortKey::PreferTags),
         "ac" | "ac-power" => Ok(PickSortKey::AcPower),
@@ -584,10 +555,7 @@ fn parse_prefer_key(raw: &str) -> CliRes<PickSortKey> {
         "load" | "low-load" => Ok(PickSortKey::LowLoad),
         "threads" | "threads-desc" => Ok(PickSortKey::ThreadsDesc),
         "host" | "host-id" => Ok(PickSortKey::HostId),
-        other => Err(format!(
-            "unknown --prefer '{other}' (expected: tags, ac, ram, load, threads)"
-        )
-        .into()),
+        _ => Err("expected: tags, ac, ram, load, threads"),
     }
 }
 
@@ -605,16 +573,16 @@ fn stdout_styled() -> bool {
 
 /// Print styled human text (`anstream` enables Windows VT and respects pipe/color state).
 fn write_out(text: &str) -> CliRes<()> {
-    let mut out = anstream::stdout().lock();
-    match out.write_all(text.as_bytes()).and_then(|()| out.flush()) {
-        Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.into()),
-        _ => Ok(()),
-    }
+    write_all(anstream::stdout().lock(), text.as_bytes())
 }
 
 /// Print byte-exact output (JSON, RPC, completions) without ANSI stream filtering.
 fn write_raw(bytes: &[u8]) -> CliRes<()> {
-    let mut out = io::stdout().lock();
+    write_all(io::stdout().lock(), bytes)
+}
+
+/// Write everything; a reader that closed the pipe early is not an error.
+fn write_all(mut out: impl Write, bytes: &[u8]) -> CliRes<()> {
     match out.write_all(bytes).and_then(|()| out.flush()) {
         Err(e) if e.kind() != io::ErrorKind::BrokenPipe => Err(e.into()),
         _ => Ok(()),
@@ -634,20 +602,22 @@ fn cmd_skill(env: &LoadedEnv, action: SkillCmd) -> CliRes {
             write_out(&md)?;
             Ok(0)
         }
-        SkillCmd::Check { agent, dir }
+        SkillCmd::Check { target }
         | SkillCmd::Install {
-            agent,
-            dir,
+            target,
             check: true,
             ..
-        } => Ok(i32::from(!print_skill_check(&md, &agent, dir.as_deref())?)),
+        } => Ok(i32::from(!print_skill_check(
+            &md,
+            &target.agent,
+            target.dir.as_deref(),
+        )?)),
         SkillCmd::Install {
-            agent,
-            dir,
+            target,
             check: false,
             ..
         } => {
-            for p in install_skill(&md, &agent, dir.as_deref())? {
+            for p in install_skill(&md, &target.agent, target.dir.as_deref())? {
                 write_out(&format!("installed -> {}\n", p.display()))?;
             }
             Ok(0)
@@ -661,14 +631,15 @@ fn cmd_for(env: &LoadedEnv, cli: &Cli, query: &str) -> CliRes<()> {
             .map(|(id, intent)| (id.as_str(), intent.title.as_str()))
             .collect();
         return emit(cli.json, &titles, || {
-            let lines = titles
-                .iter()
-                .map(|(id, title)| format!("{id:<12} {title}\n"));
-            lines.collect::<Vec<_>>().concat()
+            let mut out = String::new();
+            for (id, title) in &titles {
+                let _ = writeln!(out, "{id:<12} {title}");
+            }
+            out
         });
     }
     let intent = resolve_intent(&env.catalog, query)?;
-    let facts = probe_local(env, cli.fresh);
+    let (facts, _) = probe_local(env, cli.fresh);
     let local = resolve_local_host_key(&env.user, &facts.host);
     let peers = load_cached_peers(&env.user, &local, &env.paths.cache());
     let eval = evaluate_intent(intent, &facts, &env.repo_ctx, &peers);
@@ -677,9 +648,16 @@ fn cmd_for(env: &LoadedEnv, cli: &Cli, query: &str) -> CliRes<()> {
 
 fn cmd_doctor(env: &LoadedEnv, mut cli: Cli) -> CliRes {
     let mut rules = env.user.doctor.clone();
-    for rule in rules.values_mut().filter(|r| r.fact.starts_with("env.")) {
-        if let DoctorAssert::Eq { value } = &mut rule.assert {
-            *value = hash_env_value(value.trim());
+    for rule in rules.values_mut() {
+        if matches!(rule.fact.parsed(), Some(FactRef::Env(_)))
+            && let DoctorAssert::Eq { value } = &mut rule.assert
+        {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                value.clear();
+            } else {
+                *value = hash_env_value(trimmed);
+            }
         }
     }
     cli.fresh = true;
@@ -733,11 +711,15 @@ fn cmd_pack(env: &LoadedEnv, action: PackCmd, as_json: bool) -> CliRes {
         PackCmd::List => {
             let packs = &env.catalog.packs;
             emit(as_json, packs, || {
-                let line = |p: &LoadedPackInfo| {
-                    let trust = format!("({:?})", p.trust);
-                    format!("{:<18} {:<8} {trust}  {}\n", p.id, p.version, p.description)
-                };
-                packs.iter().map(line).collect::<Vec<_>>().concat()
+                let mut out = String::new();
+                for p in packs {
+                    let _ = writeln!(
+                        out,
+                        "{:<18} {:<8} ({:?})  {}",
+                        p.id, p.version, p.trust, p.description
+                    );
+                }
+                out
             })?;
             Ok(0)
         }
@@ -766,8 +748,10 @@ fn cmd_pack(env: &LoadedEnv, action: PackCmd, as_json: bool) -> CliRes {
 fn cmd_trust(trust_file: &Path, target: &Path, revoke: bool, list: bool) -> CliRes<()> {
     let mut store = TrustStore::load(trust_file);
     if list {
-        let rows = store.files.iter().map(|(k, v)| format!("{v:.12}  {k}\n"));
-        let rows = rows.collect::<Vec<_>>().concat();
+        let mut rows = String::new();
+        for (k, v) in &store.files {
+            let _ = writeln!(rows, "{v:.12}  {k}");
+        }
         return write_out(if rows.is_empty() {
             "no trusted repo configs\n"
         } else {
@@ -803,13 +787,11 @@ fn cmd_schema(target: Option<&str>, write_dir: Option<&Path>) -> CliRes {
         ("rpc-request", schemars::schema_for!(RpcRequest)),
         ("rpc-response", schemars::schema_for!(RpcResponse)),
     ];
+    let pretty = |s: &schemars::Schema| serde_json::to_string_pretty(s).map(|j| j + "\n");
     if let Some(dir) = write_dir {
         fs::create_dir_all(dir)?;
         for (k, s) in schemas {
-            fs::write(
-                dir.join(format!("{k}.schema.json")),
-                format!("{}\n", serde_json::to_string_pretty(&s)?),
-            )?;
+            fs::write(dir.join(format!("{k}.schema.json")), pretty(&s)?)?;
         }
         write_out(&format!("wrote JSON schemas into {}\n", dir.display()))?;
     } else {
@@ -818,7 +800,7 @@ fn cmd_schema(target: Option<&str>, write_dir: Option<&Path>) -> CliRes {
             .into_iter()
             .find(|(k, _)| *k == want)
             .ok_or_else(|| format!("unknown schema '{want}' (expected: config, pack, repo, rpc-request, rpc-response)"))?;
-        write_out(&format!("{}\n", serde_json::to_string_pretty(&s)?))?;
+        write_raw(pretty(&s)?.as_bytes())?;
     }
     Ok(0)
 }

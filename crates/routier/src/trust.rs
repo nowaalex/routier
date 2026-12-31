@@ -62,3 +62,9 @@ pub fn canonical_key(path: &Path) -> String {
 pub fn canonicalize(path: &Path) -> PathBuf {
     dunce::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
+
+/// Raw `std::fs::canonicalize` preserving Windows `\\?\` prefixes so prefix comparisons
+/// across `MAX_PATH` stay aligned; falls back to the input path when resolution fails.
+pub fn raw_canonicalize(path: &Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}

@@ -4,7 +4,7 @@ use std::ops::Deref;
 use std::path::{Path, PathBuf};
 
 use crate::config::{expand_tilde, home_dir, list_dir};
-use crate::trust::canonicalize;
+use crate::trust::{canonicalize, raw_canonicalize};
 
 /// In-memory index of executables discovered across PATH and well-known toolchain directories.
 #[derive(Debug, Clone)]
@@ -105,11 +105,15 @@ impl PathIndex {
     }
 }
 
-pub fn cargo_home_dir() -> Option<PathBuf> {
-    std::env::var_os("CARGO_HOME")
+fn env_or_home(var: &str, rel: &str) -> Option<PathBuf> {
+    std::env::var_os(var)
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".cargo")))
+        .or_else(|| home_dir().map(|h| h.join(rel)))
+}
+
+pub fn cargo_home_dir() -> Option<PathBuf> {
+    env_or_home("CARGO_HOME", ".cargo")
 }
 
 fn collect_search_dirs(
@@ -119,14 +123,13 @@ fn collect_search_dirs(
 ) -> Vec<PathBuf> {
     // Never index binaries of the current repository (e.g. `node_modules/.bin` on PATH).
     // Compare raw `fs::canonicalize` paths on both sides so Windows `\\?\` long paths stay aligned.
-    let canon = |p: &Path| fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
-    let canon_repo = repo_root.map(canon);
+    let canon_repo = repo_root.map(raw_canonicalize);
     let path_var = std::env::var_os("PATH").unwrap_or_default();
     let mut dirs: Vec<PathBuf> = std::env::split_paths(&path_var)
         .filter(|p| {
             !canon_repo
                 .as_ref()
-                .is_some_and(|repo| canon(p).starts_with(repo))
+                .is_some_and(|repo| raw_canonicalize(p).starts_with(repo))
         })
         .collect();
     dirs.extend(cargo_home_dir().map(|c| c.join("bin")));
@@ -139,23 +142,31 @@ fn collect_search_dirs(
             "scoop/shims",
         ];
         dirs.extend(user_dirs.map(|rel| home.join(rel)));
-        dirs.extend(rustup_toolchain_bins(&home));
     }
-    dirs.extend(["/opt/homebrew/bin", "/usr/local/bin", "/usr/bin"].map(PathBuf::from));
+    dirs.extend(rustup_toolchain_bins());
+    dirs.extend(
+        [
+            "/opt/homebrew/bin",
+            "/usr/local/bin",
+            "/usr/bin",
+            "/usr/sbin",
+        ]
+        .map(PathBuf::from),
+    );
     dirs.extend_from_slice(extra_user_dirs);
 
     let mut seen = HashSet::new();
     dirs.retain(|p| {
         let foreign_mount = wsl && p.starts_with("/mnt/");
-        p.is_absolute() && !foreign_mount && seen.insert(p.clone()) && p.is_dir()
+        p.is_absolute() && !foreign_mount && p.is_dir() && seen.insert(raw_canonicalize(p))
     });
     dirs
 }
 
-fn rustup_toolchain_bins(home: &Path) -> Vec<PathBuf> {
-    let base = std::env::var_os("RUSTUP_HOME")
-        .filter(|v| !v.is_empty())
-        .map_or_else(|| home.join(".rustup"), PathBuf::from);
+fn rustup_toolchain_bins() -> Vec<PathBuf> {
+    let Some(base) = env_or_home("RUSTUP_HOME", ".rustup") else {
+        return Vec::new();
+    };
     let mut bins: Vec<PathBuf> = list_dir(&base.join("toolchains"))
         .map(|(_, path)| path.join("bin"))
         .collect();

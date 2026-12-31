@@ -6,7 +6,6 @@ use serde::{Deserialize, Serialize};
 use schemars::JsonSchema;
 
 use crate::model::WhenPredicate;
-use crate::types::EntityId;
 
 /// Complete observed facts collected from a host (local or remote via `_rpc`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -49,6 +48,14 @@ impl HostFacts {
 
     pub fn has(&self, id: &str) -> bool {
         self.tool(id).is_some()
+    }
+
+    /// Value of custom probe `id`; older peers may report a missing one as `""`.
+    pub fn probe(&self, id: &str) -> Option<&str> {
+        self.probes
+            .get(id)
+            .map(String::as_str)
+            .filter(|v| !v.is_empty())
     }
 }
 
@@ -193,11 +200,8 @@ impl PowerState {
         match self {
             Self::Ac => "AC".to_owned(),
             Self::Battery { percent, charging } => {
-                if *charging {
-                    format!("AC {percent}%")
-                } else {
-                    format!("BAT {percent}%")
-                }
+                let tag = if *charging { "AC" } else { "BAT" };
+                format!("{tag} {percent}%")
             }
             Self::Unknown => "?".to_owned(),
         }
@@ -272,13 +276,32 @@ pub struct RepoContext {
     pub existing_files: BTreeSet<String>,
 }
 
+/// Static host & repository part of `WhenPredicate` (safe before tools are probed).
+pub fn matches_when_env(pred: &WhenPredicate, facts: &HostFacts, repo: &RepoContext) -> bool {
+    pred.os
+        .as_deref()
+        .is_none_or(|v| v.iter().any(|o| o.to_string() == facts.os))
+        && pred
+            .arch
+            .as_deref()
+            .is_none_or(|v| v.iter().any(|a| a.to_string() == facts.arch))
+        && pred.wsl.is_none_or(|want| want == facts.wsl)
+        && pred
+            .repo
+            .as_deref()
+            .is_none_or(|v| v.iter().any(|f| repo.existing_files.contains(f)))
+}
+
+/// Tool-presence part of `WhenPredicate` (`has` and `has_any`).
+pub fn matches_when_tools(pred: &WhenPredicate, has: impl Fn(&str) -> bool) -> bool {
+    pred.has.iter().flatten().all(|t| has(t))
+        && pred
+            .has_any
+            .as_deref()
+            .is_none_or(|v| v.iter().any(|t| has(t)))
+}
+
 /// Evaluate a `WhenPredicate` against observed host facts and repo files.
 pub fn matches_when(pred: &WhenPredicate, facts: &HostFacts, repo: &RepoContext) -> bool {
-    let any = |ids: &Vec<EntityId>| ids.iter().any(|t| facts.has(t));
-    (pred.os.as_ref()).is_none_or(|v| v.iter().any(|o| o.to_string() == facts.os))
-        && (pred.arch.as_ref()).is_none_or(|v| v.iter().any(|a| a.to_string() == facts.arch))
-        && pred.wsl.is_none_or(|want| want == facts.wsl)
-        && pred.has.iter().flatten().all(|t| facts.has(t))
-        && pred.has_any.as_ref().is_none_or(any)
-        && (pred.repo.as_ref()).is_none_or(|v| v.iter().any(|f| repo.existing_files.contains(f)))
+    matches_when_env(pred, facts, repo) && matches_when_tools(pred, |t| facts.has(t))
 }

@@ -4,17 +4,19 @@ pub mod hw;
 pub mod metadata;
 pub mod path_index;
 
+use std::borrow::Borrow;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use routier_core::builtin_probes::{
-    BuiltinProbeRecipe, ProbeParseOutcome, lookup_builtin_probe, short_version,
+use routier_core::builtin_probes::{ProbeParseOutcome, lookup_builtin_probe, short_version};
+use routier_core::facts::{
+    HostFacts, ToolObservation, ToolStatus, VersionSource, matches_when_env, matches_when_tools,
 };
-use routier_core::facts::{HostFacts, ToolObservation, ToolStatus, VersionSource, matches_when};
 use routier_core::merge::{CompiledCatalog, ResolvedTool, ResolvedToolProbe};
 use routier_core::model::UserConfig;
+use routier_core::types::FactRef;
 use routier_core::wire::RpcToolSpec;
 
 use crate::cache::{CachedVersion, is_fresh, load_cache, now_unix, write_cache_best_effort};
@@ -60,76 +62,48 @@ pub struct ProbeOptions {
     pub extra_env_vars: Vec<String>,
 }
 
-/// How to obtain a tool's version by running it.
-enum SubprocProbe<'a> {
-    Builtin(&'static BuiltinProbeRecipe),
-    UserCmd(&'a [String]),
-}
-
-impl<'a> SubprocProbe<'a> {
-    fn of(probe: &'a ResolvedToolProbe) -> Self {
-        match probe {
-            ResolvedToolProbe::Builtin { id } => Self::Builtin(lookup_builtin_probe(*id)),
-            ResolvedToolProbe::UserCmd { args } => Self::UserCmd(args),
-        }
+/// Obtain a tool's version by running it.
+fn run_probe(probe: &ResolvedToolProbe, found: &DiscoveredBin) -> ToolObservation {
+    if found.is_unsafe_to_run() {
+        return observe_present(found);
     }
-
-    fn args(&self) -> Vec<&str> {
-        match self {
-            Self::Builtin(recipe) => recipe.args.to_vec(),
-            Self::UserCmd(args) => args.iter().map(String::as_str).collect(),
+    let args: Vec<&str> = match probe {
+        ResolvedToolProbe::Builtin { id } => lookup_builtin_probe(*id).args.to_vec(),
+        ResolvedToolProbe::UserCmd { args } => args.iter().map(String::as_str).collect(),
+    };
+    let Some(out) = run_supervised(&found.path, &args, VERSION_TIMEOUT) else {
+        return observe(found, ToolStatus::Failed, None, VersionSource::Subprocess);
+    };
+    let text = if !out.stdout.trim().is_empty() {
+        out.stdout.as_str()
+    } else if out.success {
+        out.stderr.as_str()
+    } else {
+        ""
+    };
+    let (status, version) = match probe {
+        ResolvedToolProbe::UserCmd { .. } => {
+            let version = || short_version(text, &found.bin_name);
+            (ToolStatus::Present, out.success.then(version).flatten())
         }
-    }
-
-    fn sig(&self) -> String {
-        match self {
-            Self::Builtin(recipe) => format!("b:{}", recipe.id),
-            Self::UserCmd(args) => format!("u:{}", args.join("\x1f")),
-        }
-    }
-
-    fn run(&self, found: &DiscoveredBin) -> ToolObservation {
-        if found.is_unsafe_to_run() {
-            return observe(found, ToolStatus::Present, None, VersionSource::None);
-        }
-        let Some(out) = run_supervised(&found.path, &self.args(), VERSION_TIMEOUT) else {
-            return observe(found, ToolStatus::Failed, None, VersionSource::Subprocess);
-        };
-        let text = if !out.stdout.trim().is_empty() {
-            out.stdout.as_str()
-        } else if out.success {
-            out.stderr.as_str()
-        } else {
-            ""
-        };
-        let (status, version) = match self {
-            Self::UserCmd(_) => {
-                let ver = out
-                    .success
-                    .then(|| short_version(text, &found.bin_name))
-                    .flatten();
-                (ToolStatus::Present, ver)
-            }
-            Self::Builtin(recipe) => {
-                if !out.success && text.is_empty() {
-                    (ToolStatus::Unverified, None)
-                } else {
-                    match recipe.parse_output(text) {
-                        ProbeParseOutcome::Verified(version) => (ToolStatus::Present, version),
-                        ProbeParseOutcome::IdentityMismatch => (ToolStatus::Unverified, None),
-                    }
-                }
-            }
-        };
-        observe(found, status, version, VersionSource::Subprocess)
-    }
+        // A failed command without stdout leaves `text` empty, which no recipe accepts.
+        ResolvedToolProbe::Builtin { id } => match lookup_builtin_probe(*id).parse_output(text) {
+            ProbeParseOutcome::Verified(version) => (ToolStatus::Present, version),
+            ProbeParseOutcome::IdentityMismatch => (ToolStatus::Unverified, None),
+        },
+    };
+    observe(found, status, version, VersionSource::Subprocess)
 }
 
 struct PendingProbe<'a> {
     tool_id: &'a str,
     found: DiscoveredBin,
-    probe: SubprocProbe<'a>,
+    probe: &'a ResolvedToolProbe,
     stamp: String,
+}
+
+fn observe_present(found: &DiscoveredBin) -> ToolObservation {
+    observe(found, ToolStatus::Present, None, VersionSource::None)
 }
 
 fn observe(
@@ -150,10 +124,10 @@ fn observe(
 }
 
 /// Present tool with a version from package metadata, if there is one.
-fn observe_unprobed(
+fn observe_unprobed<S: AsRef<str>>(
     found: &DiscoveredBin,
     metadata: &MetadataVersions,
-    pkg_names: &[&str],
+    pkg_names: &[S],
 ) -> ToolObservation {
     let version = (!found.is_shim && !found.is_unsafe_to_run())
         .then(|| metadata.lookup(&found.resolved_path, &found.bin_name, pkg_names))
@@ -189,33 +163,48 @@ pub fn collect_local_facts(env: &LoadedEnv, opts: &ProbeOptions) -> (HostFacts, 
 
     let repo_root = env.repo_root.as_deref();
     let extra_base = repo_root.unwrap_or_else(|| Path::new("."));
-    let extra_dirs = user.extra_bin_dirs.iter();
-    let extra_dirs: Vec<PathBuf> = extra_dirs.map(|d| expand_tilde(d, extra_base)).collect();
+    let extra_dirs: Vec<PathBuf> = user
+        .extra_bin_dirs
+        .iter()
+        .map(|d| expand_tilde(d, extra_base))
+        .collect();
     let index = PathIndex::build(repo_root, &extra_dirs, wsl);
     let metadata = MetadataVersions::load();
 
     let versions_path = cache.file("versions", &facts.machine_id);
     let mut versions: BTreeMap<String, CachedVersion> = load_cache(&versions_path, opts.fresh);
-    let (mut tools, mut pending, mut seen_bins) = (BTreeMap::new(), Vec::new(), HashSet::new());
+    // 1. Discover binaries matching static env/repo predicates without spawning subprocesses.
+    let mut discovered: BTreeMap<&str, (&ResolvedTool, DiscoveredBin)> = BTreeMap::new();
     for (tool_id, tool) in &env.catalog.tools {
         if tool
             .when
             .as_ref()
-            .is_some_and(|w| !matches_when(w, &facts, &env.repo_ctx))
+            .is_some_and(|w| !matches_when_env(w, &facts, &env.repo_ctx))
         {
             continue;
         }
-        let Some(found) = locate_tool(tool, &index) else {
-            continue;
-        };
-        seen_bins.insert(found.bin_name.clone());
-        seen_bins.extend(tool.bins.iter().cloned());
+        if let Some(found) = locate_tool(tool, &index) {
+            discovered.insert(tool_id.as_str(), (tool, found));
+        }
+    }
+    // 2. Prune tools whose `when.has` / `when.has_any` cannot be met before running probes.
+    prune_unmet_deps(&mut discovered, &env.catalog, BTreeMap::contains_key);
 
-        let Some(probe) = tool.probe.as_ref().map(SubprocProbe::of) else {
-            tools.insert(tool_id.clone(), observe_unprobed(&found, &metadata, &[]));
+    // 3. Collect versions via metadata/cache/subprocesses only for eligible tools.
+    let mut pending = Vec::new();
+    for (tool_id, (tool, found)) in discovered {
+        let Some(probe) = &tool.probe else {
+            facts.tools.insert(
+                tool_id.to_owned(),
+                observe_unprobed(&found, &metadata, &tool.aka),
+            );
             continue;
         };
-        let stamp = format!("{}|{}|{}", found.stamp(), found.is_shim, probe.sig());
+        let sig = match probe {
+            ResolvedToolProbe::Builtin { id } => format!("b:{id}"),
+            ResolvedToolProbe::UserCmd { args } => format!("u:{}", args.join("\x1f")),
+        };
+        let stamp = format!("{}|{}|{sig}", found.stamp(), found.is_shim);
         let obs = if let Some(e) = versions.get(tool_id)
             && !found.is_shim
             && e.stamp == stamp
@@ -223,11 +212,11 @@ pub fn collect_local_facts(env: &LoadedEnv, opts: &ProbeOptions) -> (HostFacts, 
         {
             observe(&found, e.status, e.version.clone(), VersionSource::Cache)
         } else if found.is_unsafe_to_run() {
-            observe(&found, ToolStatus::Present, None, VersionSource::None)
+            observe_present(&found)
         } else if !opts.fresh
-            && let SubprocProbe::Builtin(recipe) = &probe
+            && let ResolvedToolProbe::Builtin { id } = probe
             && !matches!(found.bin_name.as_str(), "sg" | "yq")
-            && let obs = observe_unprobed(&found, &metadata, recipe.pkg_names)
+            && let obs = observe_unprobed(&found, &metadata, lookup_builtin_probe(*id).pkg_names)
             && obs.version.is_some()
         {
             obs
@@ -240,12 +229,16 @@ pub fn collect_local_facts(env: &LoadedEnv, opts: &ProbeOptions) -> (HostFacts, 
             });
             continue;
         };
-        tools.insert(tool_id.clone(), obs);
+        facts.tools.insert(tool_id.to_owned(), obs);
     }
 
     let mut cache_dirty = false;
     for (tool_id, stamp, obs) in run_bounded(&pending, |p| {
-        (p.tool_id.to_owned(), p.stamp.clone(), p.probe.run(&p.found))
+        (
+            p.tool_id.to_owned(),
+            p.stamp.clone(),
+            run_probe(p.probe, &p.found),
+        )
     }) {
         if !obs.is_shim {
             versions.insert(
@@ -259,28 +252,56 @@ pub fn collect_local_facts(env: &LoadedEnv, opts: &ProbeOptions) -> (HostFacts, 
             );
             cache_dirty = true;
         }
-        tools.insert(tool_id, obs);
+        facts.tools.insert(tool_id, obs);
     }
     if cache_dirty {
         write_cache_best_effort(&versions_path, &versions);
     }
 
+    // 4. Re-prune after identity verification (e.g. a dependency turned out `Unverified`).
+    prune_unmet_deps(&mut facts.tools, &env.catalog, |m, id| {
+        m.get(id).is_some_and(ToolObservation::is_available)
+    });
+
+    // 5. Probe caller-requested `extra_tools` after local `when` filtering so peer predicates
+    //    never veto tools explicitly requested over RPC.
     for spec in &opts.extra_tools {
-        if !tools.contains_key(&spec.id)
+        if !facts.tools.contains_key(&spec.id)
             && let Some(found) = index
                 .find_any(&spec.bins)
                 .or_else(|| index.find_any(&[&*spec.id]))
         {
-            tools.insert(spec.id.clone(), observe_unprobed(&found, &metadata, &[]));
+            facts.tools.insert(
+                spec.id.clone(),
+                observe_unprobed(&found, &metadata, &spec.aka),
+            );
         }
     }
-    facts.tools = tools;
+
+    // 6. Compute `seen_bins` from surviving observations so filtered tools stay eligible for `extra`.
+    let seen_bins: HashSet<&str> = facts
+        .tools
+        .iter()
+        .flat_map(|(id, obs)| {
+            let bins = env
+                .catalog
+                .tools
+                .get(id.as_str())
+                .into_iter()
+                .flat_map(|t| &t.bins);
+            obs.bin_name
+                .as_deref()
+                .into_iter()
+                .chain(bins.map(String::as_str))
+        })
+        .collect();
 
     let ignored =
         |b: &str| DEFAULT_NOISE_BINS.contains(&b) || user.ignore_extra.iter().any(|i| **i == *b);
-    let extra = index.extra_candidates.iter();
-    facts.extra_bins = extra
-        .filter(|b| !seen_bins.contains(*b) && !ignored(b))
+    facts.extra_bins = index
+        .extra_candidates
+        .iter()
+        .filter(|b| !seen_bins.contains(b.as_str()) && !ignored(b))
         .cloned()
         .collect();
 
@@ -313,12 +334,19 @@ pub fn collect_local_facts(env: &LoadedEnv, opts: &ProbeOptions) -> (HostFacts, 
 
 /// `sysctl.*` and `env.*` keys referenced by the user's doctor rules.
 pub fn doctor_keys(user: &UserConfig) -> (BTreeSet<String>, BTreeSet<String>) {
-    let keys = |prefix: &str| {
-        let facts = user.doctor.values().map(|r| &r.fact);
-        let keys = facts.filter_map(|f| f.strip_prefix(prefix));
-        keys.map(str::to_owned).collect()
-    };
-    (keys("sysctl."), keys("env."))
+    let (mut sysctls, mut env_vars) = (BTreeSet::new(), BTreeSet::new());
+    for f in user.doctor.values().filter_map(|r| r.fact.parsed()) {
+        match f {
+            FactRef::Sysctl(k) => {
+                sysctls.insert(k.to_owned());
+            }
+            FactRef::Env(k) => {
+                env_vars.insert(k.to_owned());
+            }
+            _ => {}
+        }
+    }
+    (sysctls, env_vars)
 }
 
 /// Ad-hoc `which`-style check for arbitrary tool names (used by `routier has` and `_rpc`).
@@ -331,8 +359,9 @@ pub fn check_specific_tools(
 ) -> BTreeMap<String, ToolObservation> {
     let check = |raw: &String| {
         if raw.eq_ignore_ascii_case("routier") {
-            let exe = std::env::current_exe().ok();
-            let exe = exe.map(|p| p.to_string_lossy().into_owned());
+            let exe = std::env::current_exe()
+                .ok()
+                .map(|p| p.to_string_lossy().into_owned());
             return ToolObservation {
                 status: ToolStatus::Present,
                 version: Some(env!("CARGO_PKG_VERSION").to_owned()),
@@ -352,7 +381,7 @@ pub fn check_specific_tools(
                 catalog.tools.get(canon).and_then(|t| t.probe.as_ref())
             && let Some(found) = index.find_any(std::slice::from_ref(raw))
         {
-            return SubprocProbe::of(probe).run(&found);
+            return run_probe(probe, &found);
         }
         let is_named = |id: &String| id.eq_ignore_ascii_case(raw);
         let custom = || {
@@ -364,17 +393,36 @@ pub fn check_specific_tools(
             .or_else(|| local_facts.tools.get(&custom()?.id))
             .cloned()
             .or_else(|| {
-                let found = index.find_any(&[canon, raw])?;
-                Some(observe(
-                    &found,
-                    ToolStatus::Present,
-                    None,
-                    VersionSource::None,
-                ))
+                // Catalog tools already went through `collect_local_facts` (including `when`).
+                (!catalog.tools.contains_key(canon))
+                    .then(|| index.find_any(&[canon, raw]))
+                    .flatten()
+                    .map(|f| observe_present(&f))
             })
             .unwrap_or_default()
     };
     names.iter().map(|raw| (raw.clone(), check(raw))).collect()
+}
+
+/// Drop catalog entries whose `when.has` / `when.has_any` cannot be satisfied by `map`.
+fn prune_unmet_deps<K: Borrow<str> + Ord + Clone, V>(
+    map: &mut BTreeMap<K, V>,
+    catalog: &CompiledCatalog,
+    present: impl Fn(&BTreeMap<K, V>, &str) -> bool,
+) {
+    while let Some(key) = map
+        .keys()
+        .find(|k| {
+            catalog
+                .tools
+                .get((*k).borrow())
+                .and_then(|t| t.when.as_ref())
+                .is_some_and(|w| !matches_when_tools(w, |t| present(map, t)))
+        })
+        .cloned()
+    {
+        map.remove::<str>(key.borrow());
+    }
 }
 
 fn locate_tool(tool: &ResolvedTool, index: &PathIndex) -> Option<DiscoveredBin> {
@@ -384,15 +432,15 @@ fn locate_tool(tool: &ResolvedTool, index: &PathIndex) -> Option<DiscoveredBin> 
         "windows" => tool.os.windows.as_ref(),
         _ => None,
     };
-    let paths = || {
-        locator?
-            .path
-            .iter()
-            .flatten()
-            .find_map(|p| PathIndex::check_explicit_path(p))
-    };
-    (locator.and_then(|l| index.find_any(l.bin.as_ref()?)))
-        .or_else(paths)
+    locator
+        .and_then(|l| index.find_any(l.bin.as_ref()?))
+        .or_else(|| {
+            locator?
+                .path
+                .iter()
+                .flatten()
+                .find_map(|p| PathIndex::check_explicit_path(p))
+        })
         .or_else(|| index.find_any(&tool.bins))
 }
 

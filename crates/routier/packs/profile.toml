@@ -23,6 +23,9 @@ flamegraph       = { in = "profile" }
 cargo-flamegraph = { in = "profile" }
 valgrind         = { in = "profile", when = { os = ["linux"] } }
 tokio-console    = { in = "profile" }
+offcputime       = { in = "profile", bin = ["offcputime", "offcputime-bpfcc", "offcputime-libbpf", "bpf-offcputime"], when = { os = ["linux"] } }
+biolatency       = { in = "profile", bin = ["biolatency", "biolatency-bpfcc", "biolatency-libbpf", "bpf-biolatency"], when = { os = ["linux"] } }
+funclatency      = { in = "profile", bin = ["funclatency", "funclatency-bpfcc", "funclatency-libbpf", "bpf-funclatency"], when = { os = ["linux"] } }
 hyperfine        = { in = "bench" }
 gungraun-runner  = { in = "bench" }
 
@@ -38,6 +41,9 @@ tracy-capture    = { for = "instrumented nanosecond zone timeline capture & CSV 
 cargo-flamegraph = { for = "quick SVG flamegraph for Rust binaries", run = ["cargo flamegraph -- <args>"] }
 tokio-console    = { for = "live async task/waker inspection", run = ["tokio-console"] }
 valgrind         = { for = "memory error and leak analysis", run = ["valgrind --leak-check=full <bin>"], when = { os = ["linux"] } }
+offcputime       = { for = "eBPF off-CPU stacks: where threads block/sleep (needs root; use -C force-frame-pointers=yes for full stacks)", run = ["sudo {bin} -p <pid> 10"], when = { os = ["linux"] } }
+biolatency       = { for = "eBPF block I/O latency histogram (needs root)", run = ["sudo {bin} -m 5 1"], when = { os = ["linux"] } }
+funclatency      = { for = "eBPF latency histogram of a kernel (`vfs_read`) or userspace function (needs root)", run = ["sudo {bin} -u -d 10 '<binary>:<function>'"], when = { os = ["linux"] } }
 
 [intents.profile.notes.on-demand]
 text = "Only profile when investigating performance; avoid speculative profiling runs."

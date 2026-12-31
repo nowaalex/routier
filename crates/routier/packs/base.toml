@@ -27,6 +27,7 @@ cmake         = { in = "build" }
 ninja         = { in = "build" }
 git           = { in = "vcs", probe = "builtin:git", core = true }
 gh            = { in = "vcs" }
+delta         = { in = "vcs", aka = ["git-delta"] }
 rg            = { in = "search-text", aka = ["ripgrep"], probe = "builtin:rg" }
 fd            = { in = "search-text", bin = ["fd", "fdfind"], aka = ["fd-find"], probe = "builtin:fd" }
 ast-grep      = { in = "search-ast", bin = ["ast-grep", "sg"], aka = ["sg"], probe = "builtin:ast-grep" }
@@ -71,7 +72,7 @@ aka   = ["find", "grep", "lint", "ast"]
 [intents.search.pick]
 ast-grep      = { for = "structural AST search/refactor across Rust/TS/JS/Python/Go", run = ["ast-grep -p '<pattern>' -l <lang> <path>"] }
 rg            = { for = "fast regex text search respecting ignore files", run = ["rg '<pattern>' <path>"] }
-fd            = { for = "fast file-name search respecting ignore files", run = ["fd '<pattern>'"] }
+fd            = { for = "fast file-name search respecting ignore files", run = ["{bin} '<pattern>'"] }
 difft         = { for = "syntax-aware structural diffs", run = ["difft <a> <b>"] }
 similarity-rs = { for = "AST-aware duplicate Rust function detection", run = ["similarity-rs <path>"] }
 similarity-ts = { for = "AST-aware duplicate TS/JS function detection", run = ["similarity-ts <path>"] }

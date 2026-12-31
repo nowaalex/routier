@@ -160,11 +160,19 @@ fn build_pack(pack_id: &str, g_acts: &[GroupAction], t_acts: &[ToolAction]) -> P
 
 #[test]
 fn all_builtin_probe_recipes_have_valid_regexes_and_bijective_lookup() {
+    use routier_core::builtin_probes::ProbeParseOutcome;
+
     for recipe in BUILTIN_PROBES {
         assert_eq!(lookup_builtin_probe(recipe.id).id, recipe.id);
         assert!(
             Regex::new(recipe.pattern).is_ok(),
             "invalid pattern on {}",
+            recipe.id
+        );
+        assert_eq!(
+            recipe.parse_output(""),
+            ProbeParseOutcome::IdentityMismatch,
+            "recipe {} must reject empty output",
             recipe.id
         );
     }
@@ -325,8 +333,20 @@ proptest! {
         let h = HostId::parse(host.clone()).unwrap();
         prop_assert_eq!(h.as_str(), host.as_str());
 
-        let fk = FactKey::parse(format!("tool.{name}.version")).unwrap();
-        prop_assert!(fk.as_str().starts_with("tool."));
+        for raw in [
+            format!("tool.{name}.version"),
+            format!("tool.{name}.present"),
+            format!("probe.{name}"),
+            format!("sysctl.kernel.{ns}"),
+            "env.ROUTIER_TEST_VAR".to_owned(),
+            "hw.os".to_owned(),
+            "hw.arch".to_owned(),
+            "hw.threads".to_owned(),
+            "hw.mem_gib".to_owned(),
+        ] {
+            let fk = FactKey::parse(raw).unwrap();
+            prop_assert!(fk.parsed().is_some());
+        }
 
         // Dangerous inputs must always fail
         let bad_traversal = format!("../{bin}");

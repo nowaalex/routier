@@ -57,20 +57,12 @@ impl MetadataVersions {
 
     /// Look up a version without spawning any subprocess, gated by `resolved_path`
     /// ownership so unrelated shims or virtualenvs never inherit distro/brew versions.
-    pub fn lookup(
+    pub fn lookup<S: AsRef<str>>(
         &self,
         resolved_path: &Path,
         bin_name: &str,
-        pkg_hints: &[&str],
+        pkg_hints: &[S],
     ) -> Option<String> {
-        let find_pkg = |map: &HashMap<String, String>| {
-            pkg_hints
-                .iter()
-                .copied()
-                .chain([bin_name])
-                .find_map(|p| map.get(p))
-                .cloned()
-        };
         if self
             .cargo_home
             .as_ref()
@@ -78,24 +70,30 @@ impl MetadataVersions {
         {
             return self.cargo_bins.get(bin_name).cloned();
         }
-        if self
+        let map = if self
             .scoop_apps
             .as_ref()
             .is_some_and(|s| resolved_path.starts_with(s))
         {
-            return find_pkg(&self.scoop_packages);
-        }
-        if resolved_path.starts_with("/opt/homebrew") || resolved_path.starts_with("/usr/local") {
-            return find_pkg(&self.brew_packages);
-        }
-        if (resolved_path.starts_with("/usr")
-            || resolved_path.starts_with("/bin")
-            || resolved_path.starts_with("/sbin"))
-            && !resolved_path.starts_with("/usr/local")
+            &self.scoop_packages
+        } else if resolved_path.starts_with("/opt/homebrew")
+            || resolved_path.starts_with("/usr/local")
         {
-            return find_pkg(&self.system_packages);
-        }
-        None
+            &self.brew_packages
+        } else if ["/usr", "/bin", "/sbin"]
+            .iter()
+            .any(|p| resolved_path.starts_with(p))
+        {
+            &self.system_packages
+        } else {
+            return None;
+        };
+        pkg_hints
+            .iter()
+            .map(AsRef::as_ref)
+            .chain([bin_name])
+            .find_map(|p| map.get(p))
+            .cloned()
     }
 
     fn load_homebrew(&mut self) {

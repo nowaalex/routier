@@ -7,13 +7,14 @@ use sysinfo::{CpuRefreshKind, Gpus, MemoryRefreshKind, RefreshKind, System};
 use routier_core::facts::{GpuInfo, GpuMemoryKind, HardwareFacts, LiveFacts, PowerState};
 
 use crate::cache::{CachePaths, GpuCache, is_fresh, load_cache, now_unix, write_cache_best_effort};
+use crate::ssh::short_name;
 use crate::trust::sha256_short;
 
 const GPU_CACHE_TTL_SECS: u64 = 6 * 3600;
 
 pub fn hostname() -> String {
     let raw = System::host_name().unwrap_or_else(|_| "localhost".to_owned());
-    raw.split('.').next().unwrap_or(&raw).to_owned()
+    short_name(&raw).to_owned()
 }
 
 pub fn machine_id(host: &str) -> String {
@@ -170,9 +171,7 @@ fn clean_gpu_name(raw: &str) -> String {
         "Intel Corporation ",
         "AMD ",
     ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest;
-        }
+        s = s.strip_prefix(prefix).unwrap_or(s);
     }
     s.replace(" Graphics", "").trim().to_owned()
 }

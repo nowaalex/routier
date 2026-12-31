@@ -3,13 +3,12 @@ use std::io::ErrorKind;
 use std::process::Command;
 use std::time::Duration;
 
+use indexmap::IndexSet;
+
 use routier_core::facts::{HostFacts, ToolObservation};
 use routier_core::model::UserConfig;
 use routier_core::snapshot::HostSnapshot;
-use routier_core::wire::{
-    MAX_RPC_RESPONSE_BYTES, PROTOCOL_VERSION, RpcOp, RpcRequest, RpcResponse, RpcToolSpec,
-    decode_response,
-};
+use routier_core::wire::{MAX_RPC_RESPONSE_BYTES, RpcRequest, RpcResponse, decode_response};
 
 use crate::cache::{
     CachePaths, RemoteHostCache, Unreachable, is_fresh, load_cache, now_unix,
@@ -22,15 +21,9 @@ const UNREACHABLE_TTL_SECS: u64 = 60;
 
 type UnreachableCache = BTreeMap<String, Unreachable>;
 
-/// Options for fleet-wide fetching.
-#[derive(Debug, Clone, Default)]
-pub struct FetchOptions {
-    pub fresh: bool,
-    pub offline: bool,
-    pub tools: Vec<String>,
-    pub extra_tools: Vec<RpcToolSpec>,
-    pub sysctls: Vec<String>,
-    pub env_vars: Vec<String>,
+/// Short (unqualified) hostname before the first `.`.
+pub fn short_name(host: &str) -> &str {
+    host.split('.').next().unwrap_or(host)
 }
 
 /// Resolve the configured host ID that corresponds to the local machine.
@@ -38,20 +31,16 @@ pub fn resolve_local_host_key(user: &UserConfig, local_hostname: &str) -> String
     if user.hosts.contains_key(local_hostname) {
         return local_hostname.to_owned();
     }
-    for (id, hc) in &user.hosts {
-        if let Some(ssh) = hc.ssh.as_deref() {
-            let short = ssh
-                .rsplit_once('@')
-                .map_or(ssh, |(_, h)| h)
-                .split('.')
-                .next()
-                .unwrap_or(ssh);
-            if short == local_hostname {
-                return id.as_str().to_owned();
-            }
-        }
-    }
-    local_hostname.to_owned()
+    user.hosts
+        .iter()
+        .find(|(_, hc)| {
+            hc.ssh.as_deref().is_some_and(|ssh| {
+                let host = ssh.rsplit_once('@').map_or(ssh, |(_, h)| h);
+                short_name(host) == local_hostname
+            })
+        })
+        .map_or(local_hostname, |(id, _)| id.as_str())
+        .to_owned()
 }
 
 /// Clear a host's negative-cache entry (called after `routier bootstrap` succeeds).
@@ -69,7 +58,8 @@ pub fn fetch_fleet(
     local_facts: HostFacts,
     local_which: BTreeMap<String, ToolObservation>,
     cache: &CachePaths,
-    opts: &FetchOptions,
+    request: &RpcRequest,
+    offline: bool,
 ) -> Vec<HostSnapshot> {
     let local = resolve_local_host_key(user, &local_facts.host);
     let order = configured_host_order(user, &local);
@@ -85,9 +75,9 @@ pub fn fetch_fleet(
         let handles: Vec<_> = (order.iter().filter(|h| **h != local))
             .map(|host| {
                 let mut snap = snapshot(host);
-                snap.error = if opts.offline {
+                snap.error = if offline {
                     Some("offline mode".to_owned())
-                } else if !opts.fresh {
+                } else if !request.fresh {
                     down.get(host)
                         .filter(|e| is_fresh(e.at, now, UNREACHABLE_TTL_SECS))
                         .map(|e| format!("{} (cached; pass --fresh to retry)", e.error))
@@ -96,7 +86,7 @@ pub fn fetch_fleet(
                 };
                 s.spawn(move || {
                     let skipped = snap.error.is_some();
-                    (fetch_remote(snap, cache, opts), skipped)
+                    (fetch_remote(snap, cache, request), skipped)
                 })
             })
             .collect();
@@ -132,10 +122,10 @@ pub fn fetch_fleet(
 }
 
 /// Query `snap.host` live, or fall back to its cached facts when it is skipped or fails.
-fn fetch_remote(mut snap: HostSnapshot, cache: &CachePaths, opts: &FetchOptions) -> HostSnapshot {
+fn fetch_remote(mut snap: HostSnapshot, cache: &CachePaths, request: &RpcRequest) -> HostSnapshot {
     let path = cache.file("remote", &snap.host);
     if snap.error.is_none() {
-        match query_remote_ssh(&snap, opts) {
+        match query_remote_ssh(&snap, request) {
             Ok(resp) => {
                 let received_at = now_unix();
                 if let Some(facts) = &resp.facts {
@@ -175,17 +165,12 @@ fn load_remote_cache(cache: &CachePaths, host: &str) -> Option<RemoteHostCache> 
 }
 
 pub fn configured_host_order(user: &UserConfig, local_host: &str) -> Vec<String> {
-    let mut order = Vec::new();
-    for h in user.fleet.hosts.iter().chain(user.hosts.keys()) {
-        let s = h.as_str().to_owned();
-        if !order.contains(&s) {
-            order.push(s);
-        }
+    let configured = user.fleet.hosts.iter().chain(user.hosts.keys());
+    let mut order: IndexSet<String> = configured.map(ToString::to_string).collect();
+    if !order.contains(local_host) {
+        order.shift_insert(0, local_host.to_owned());
     }
-    if !order.iter().any(|h| h == local_host) {
-        order.insert(0, local_host.to_owned());
-    }
-    order
+    order.into_iter().collect()
 }
 
 /// Normalize a remote binary path (stripping leading `~/` so it stays relative to `$HOME`).
@@ -231,7 +216,7 @@ pub fn ssh_exec(
     })
 }
 
-fn query_remote_ssh(snap: &HostSnapshot, opts: &FetchOptions) -> Result<RpcResponse, String> {
+fn query_remote_ssh(snap: &HostSnapshot, request: &RpcRequest) -> Result<RpcResponse, String> {
     let host = &snap.host;
     let remote_cmd = match snap.config.bin.as_deref() {
         Some(bin) if !is_safe_remote_bin(bin) => {
@@ -240,20 +225,9 @@ fn query_remote_ssh(snap: &HostSnapshot, opts: &FetchOptions) -> Result<RpcRespo
         Some(bin) => format!("{} _rpc", normalize_remote_bin(bin)),
         None => "PATH=\"$HOME/.local/bin:$PATH\" routier _rpc".to_owned(),
     };
-    let op = if opts.tools.is_empty() {
-        RpcOp::Facts
-    } else {
-        RpcOp::Has
-    };
     let req = RpcRequest {
-        protocol: PROTOCOL_VERSION,
         id: format!("{host}-{}", now_unix()),
-        op,
-        fresh: opts.fresh,
-        tools: opts.tools.clone(),
-        extra_tools: opts.extra_tools.clone(),
-        sysctls: opts.sysctls.clone(),
-        env_vars: opts.env_vars.clone(),
+        ..request.clone()
     };
     let line = serde_json::to_string(&req).map_err(|e| e.to_string())? + "\n";
     let target = snap.config.ssh.as_deref().unwrap_or(host);
@@ -298,18 +272,19 @@ fn short_writable_control_path() -> Option<String> {
 
 fn summarize_ssh_error(host: &str, stderr: &str) -> String {
     let lower = stderr.to_ascii_lowercase();
+    let has = |a, b| lower.contains(a) || lower.contains(b);
     let first = stderr
         .lines()
         .map(str::trim)
         .find(|l| !l.is_empty())
         .unwrap_or("ssh failed");
-    if lower.contains("permission denied") || lower.contains("authentication failed") {
+    if has("permission denied", "authentication failed") {
         format!("ssh-auth: {first}")
-    } else if lower.contains("not found") || lower.contains("no such file") {
+    } else if has("not found", "no such file") {
         format!("not-installed: remote routier missing (run `routier bootstrap {host}`)")
-    } else if lower.contains("timed out") || lower.contains("could not resolve") {
+    } else if has("timed out", "could not resolve") {
         format!("timeout: {first}")
-    } else if lower.contains("toml parse error") || lower.contains("unknown field") {
+    } else if has("toml parse error", "unknown field") {
         format!(
             "config-error: remote config incompatible — upgrade with `routier bootstrap {host}` ({first})"
         )
@@ -344,18 +319,18 @@ pub fn load_cached_peers(
 
 /// Allow-list for an OpenSSH destination argument (supports `user@host` and `ssh://user@[::1]:22`).
 pub fn is_safe_ssh_target(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('-')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-/@:~+%[]".contains(c))
+    is_plain_argument(s, "._-/@:~+%[]")
 }
 
 /// Allow-list for a remote executable path spliced unquoted into a remote command line.
 pub fn is_safe_remote_bin(s: &str) -> bool {
-    !s.is_empty()
-        && !s.starts_with('-')
-        && s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || "._-/@:~+%\\".contains(c))
+    is_plain_argument(s, "._-/@:~+%\\")
+}
+
+/// Non-empty, not an option, and only ASCII alphanumerics plus `punctuation`.
+fn is_plain_argument(s: &str, punctuation: &str) -> bool {
+    let allowed = |c: char| c.is_ascii_alphanumeric() || punctuation.contains(c);
+    !s.is_empty() && !s.starts_with('-') && s.chars().all(allowed)
 }
 
 /// Allow-list for a remote destination path spliced inside POSIX single quotes `'...'`.

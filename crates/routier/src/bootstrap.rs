@@ -2,6 +2,8 @@ use std::fmt::Write;
 use std::fs;
 use std::time::Duration;
 
+use clap::Args;
+
 use routier_core::doctor::is_version_greater;
 use routier_core::model::UserConfig;
 use routier_core::types::HostId;
@@ -19,21 +21,41 @@ const INSTALL_SH_URL: &str = "https://raw.githubusercontent.com/nowaalex/routier
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(600);
 
-#[derive(Debug, Clone, Default)]
-pub struct BootstrapOptions {
-    pub ssh_override: Option<String>,
-    pub bin_override: Option<String>,
-    pub copy_config: bool,
-    pub sync_skills: bool,
-    pub force: bool,
+#[derive(Debug, Args)]
+pub struct BootstrapArgs {
+    #[arg(conflicts_with = "all")]
+    host: Option<String>,
+    #[arg(long)]
+    all: bool,
+    #[arg(long, conflicts_with = "all")]
+    ssh: Option<String>,
+    #[arg(long)]
+    bin: Option<String>,
+    /// Also sync `config.toml`, local packs, and agent skills
+    #[arg(long)]
+    copy_config: bool,
+    /// Also refresh agent skills on the peer
+    #[arg(long)]
+    sync_skills: bool,
+    #[arg(long)]
+    force: bool,
 }
 
-/// Upgrade/bootstrap all configured remote hosts in `[hosts.*]`.
-pub fn run_bootstrap_all(
-    opts: &BootstrapOptions,
+/// Run `routier bootstrap` for one host or, with `--all`, for every configured one.
+pub fn run_bootstrap(
+    args: &BootstrapArgs,
     user: &UserConfig,
     paths: &AppPaths,
 ) -> Result<i32, String> {
+    match &args.host {
+        _ if args.all => bootstrap_all(args, user, paths),
+        Some(host) => bootstrap_host(host, args, user, paths).map(|()| 0),
+        None => Err("specify `<host>` or `--all`".to_owned()),
+    }
+}
+
+/// Upgrade/bootstrap all configured remote hosts in `[hosts.*]`.
+fn bootstrap_all(opts: &BootstrapArgs, user: &UserConfig, paths: &AppPaths) -> Result<i32, String> {
     let local = resolve_local_host_key(user, &hostname());
     let remotes: Vec<&HostId> = user.hosts.keys().filter(|h| ***h != *local).collect();
     if remotes.is_empty() {
@@ -41,7 +63,7 @@ pub fn run_bootstrap_all(
     }
     let mut code = 0;
     for host in remotes {
-        if let Err(e) = run_bootstrap(host, opts, user, paths) {
+        if let Err(e) = bootstrap_host(host, opts, user, paths) {
             eprintln!("error    -> {host}: {e}");
             code = 1;
         }
@@ -51,17 +73,17 @@ pub fn run_bootstrap_all(
 
 /// Install or upgrade `routier` onto a remote SSH peer, register it in local
 /// `config.toml`, optionally sync config and skills, and verify via `--version`.
-pub fn run_bootstrap(
+fn bootstrap_host(
     host: &str,
-    opts: &BootstrapOptions,
+    opts: &BootstrapArgs,
     user: &UserConfig,
     paths: &AppPaths,
-) -> Result<i32, String> {
+) -> Result<(), String> {
     HostId::parse(host).map_err(|e| format!("invalid host id: {e}"))?;
     let hc = user.hosts.get(host).cloned().unwrap_or_default();
-    let ssh = opts.ssh_override.clone().or(hc.ssh);
+    let ssh = opts.ssh.clone().or(hc.ssh);
     let target = ssh.as_deref().unwrap_or(host);
-    let bin = opts.bin_override.clone().or(hc.bin);
+    let bin = opts.bin.clone().or(hc.bin);
     let remote_bin = normalize_remote_bin(bin.as_deref().unwrap_or(".local/bin/routier"));
     if !is_safe_remote_bin(remote_bin) {
         return Err(format!("unsafe bin path '{remote_bin}' for '{host}'"));
@@ -151,7 +173,7 @@ pub fn run_bootstrap(
         ""
     };
     println!("verified -> {host}: routier {from}{new_ver}{skills}");
-    Ok(0)
+    Ok(())
 }
 
 /// Map a local non-builtin pack reference from `config.toml` to a POSIX remote path.
@@ -250,11 +272,13 @@ fn ensure_host_registered(
     if toml::from_str::<UserConfig>(&cfg).is_ok_and(|c| c.hosts.contains_key(host)) {
         return Ok(false);
     }
-    if !cfg.is_empty() && !cfg.ends_with('\n') {
-        cfg.push('\n');
-    }
-    if !cfg.is_empty() && !cfg.ends_with("\n\n") {
-        cfg.push('\n');
+    if !cfg.is_empty() {
+        if !cfg.ends_with('\n') {
+            cfg.push('\n');
+        }
+        if !cfg.ends_with("\n\n") {
+            cfg.push('\n');
+        }
     }
     let _ = write!(
         cfg,

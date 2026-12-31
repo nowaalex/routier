@@ -6,7 +6,7 @@ use std::time::Duration;
 use indexmap::IndexMap;
 
 use routier_core::facts::{HostFacts, RepoContext, matches_when};
-use routier_core::model::CustomProbeSpec;
+use routier_core::model::{CustomProbeSpec, ProbeMatchRule};
 use routier_core::types::EntityId;
 
 use crate::cache::{
@@ -31,8 +31,7 @@ pub fn evaluate_custom_probes(
     let mut ttl_cache: BTreeMap<String, CachedProbe> = load_cache(&cache_path, fresh);
     let (now, mut dirty, mut out) = (now_unix(), false, BTreeMap::new());
 
-    for (name_id, spec) in specs {
-        let name = name_id.as_str();
+    for (name, spec) in specs {
         if spec.when().is_some_and(|w| !matches_when(w, facts, repo)) {
             continue;
         }
@@ -40,30 +39,33 @@ pub fn evaluate_custom_probes(
             CustomProbeSpec::Command { ttl_secs, .. } => ttl_secs.unwrap_or(15),
             _ => 0,
         };
-        if let Some(c) = ttl_cache.get(name)
-            && is_fresh(c.checked_at, now, ttl)
-        {
-            out.insert(name.to_owned(), c.value.clone());
+        let cached = ttl_cache.get(name.as_str());
+        if let Some(c) = cached.filter(|c| is_fresh(c.checked_at, now, ttl)) {
+            out.insert(name.to_string(), c.value.clone());
             continue;
         }
-        let value = run_single_probe(spec, path_index);
+        let value = run_single_probe(spec, path_index).unwrap_or_default();
         if ttl > 0 {
             let entry = CachedProbe {
                 value: value.clone(),
                 checked_at: now,
             };
-            ttl_cache.insert(name.to_owned(), entry);
+            ttl_cache.insert(name.to_string(), entry);
             dirty = true;
         }
-        out.insert(name.to_owned(), value);
+        out.insert(name.to_string(), value);
     }
     if dirty {
         write_cache_best_effort(&cache_path, &ttl_cache);
     }
+    // A missing file, variable, or sysctl is an absent fact, never an empty one.
+    out.retain(|_, value| !value.is_empty());
     out
 }
 
-fn run_single_probe(spec: &CustomProbeSpec, path_index: &PathIndex) -> String {
+/// Probe value, or `None` when the probed thing does not exist and the spec declares no default.
+fn run_single_probe(spec: &CustomProbeSpec, path_index: &PathIndex) -> Option<String> {
+    let or_none = |d: &Option<String>| Some(d.as_deref().unwrap_or("none").to_owned());
     match spec {
         CustomProbeSpec::Command {
             cmd,
@@ -72,67 +74,26 @@ fn run_single_probe(spec: &CustomProbeSpec, path_index: &PathIndex) -> String {
             default,
             ..
         } => {
-            let fallback = default.clone().unwrap_or_else(|| "none".to_owned());
-            let Some(prog_name) = cmd.first() else {
-                return fallback;
-            };
-            let prog_path = if Path::new(prog_name).is_absolute() {
-                PathBuf::from(prog_name)
-            } else if let Some(f) = path_index.find_any(std::slice::from_ref(prog_name))
-                && !f.is_unsafe_to_run()
-            {
-                f.path
-            } else {
-                return fallback;
-            };
-            let args: Vec<&str> = cmd.iter().skip(1).map(String::as_str).collect();
-            let Some(res) = run_supervised(
-                &prog_path,
-                &args,
-                Duration::from_millis(timeout_ms.unwrap_or(2000)),
-            ) else {
-                return fallback;
-            };
-            let combined = format!("{}\n{}", res.stdout, res.stderr);
-            for rule in rules {
-                if combined.contains(&rule.contains)
-                    && rule
-                        .and_contains
-                        .as_deref()
-                        .is_none_or(|s| combined.contains(s))
-                {
-                    return rule.value.clone();
-                }
-            }
-            if rules.is_empty() && res.success {
-                return res
-                    .stdout
-                    .lines()
-                    .next()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map_or(fallback, str::to_owned);
-            }
-            fallback
+            let timeout = Duration::from_millis(timeout_ms.unwrap_or(2000));
+            run_command_probe(cmd, timeout, rules, path_index).or_else(|| or_none(default))
         }
         CustomProbeSpec::FileAccess { path, .. } => {
             let p = expand_home(path);
-            if !p.exists() {
+            let state = if !p.exists() {
                 "none"
             } else if fs::File::open(&p).is_ok() {
                 "ok"
             } else {
                 "root-only"
-            }
-            .to_owned()
+            };
+            Some(state.to_owned())
         }
         CustomProbeSpec::FileHash { path, .. } => {
-            fs::read(expand_home(path)).map_or_else(|_| String::new(), |b| sha256_short(&b, 12))
+            let bytes = fs::read(expand_home(path)).ok()?;
+            Some(sha256_short(&bytes, 12))
         }
-        CustomProbeSpec::Env { var, .. } => {
-            std::env::var(var).unwrap_or_default().trim().to_owned()
-        }
-        CustomProbeSpec::Sysctl { key, .. } => read_sysctl(key).unwrap_or_default(),
+        CustomProbeSpec::Env { var, .. } => Some(std::env::var(var).ok()?.trim().to_owned()),
+        CustomProbeSpec::Sysctl { key, .. } => read_sysctl(key),
         CustomProbeSpec::DirGlobLatest {
             path,
             prefix,
@@ -147,10 +108,37 @@ fn run_single_probe(spec: &CustomProbeSpec, path_index: &PathIndex) -> String {
             names
                 .filter(|n| n.starts_with(prefix.as_str()))
                 .max_by_key(revision)
-                .or_else(|| default.clone())
-                .unwrap_or_else(|| "none".to_owned())
+                .or_else(|| or_none(default))
         }
     }
+}
+
+/// Value of the first matching rule, or the first stdout line when there are no rules.
+fn run_command_probe(
+    cmd: &[String],
+    timeout: Duration,
+    rules: &[ProbeMatchRule],
+    path_index: &PathIndex,
+) -> Option<String> {
+    let (program, args) = cmd.split_first()?;
+    let path = if Path::new(program).is_absolute() {
+        PathBuf::from(program)
+    } else {
+        let found = path_index.find_any(std::slice::from_ref(program));
+        found.filter(|f| !f.is_unsafe_to_run())?.path
+    };
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let res = run_supervised(&path, &args, timeout)?;
+    if rules.is_empty() {
+        let line = res.stdout.lines().next().filter(|_| res.success)?.trim();
+        return (!line.is_empty()).then(|| line.to_owned());
+    }
+    let output = format!("{}\n{}", res.stdout, res.stderr);
+    let has = |s: &String| output.contains(s);
+    let hit = rules
+        .iter()
+        .find(|r| has(&r.contains) && r.and_contains.as_ref().is_none_or(has))?;
+    Some(hit.value.clone())
 }
 
 /// Read a kernel sysctl value natively on Linux (`/proc/sys/...`) or via `sysctl -n` on macOS.

@@ -16,10 +16,20 @@ pub struct LeakScanContext {
     pub local_username: Option<String>,
 }
 
+/// Machine-readable category of a `ValidationIssue`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ValidationIssueKind {
+    TextTooLong,
+    DangerousChar,
+    Leak,
+}
+
 /// Single diagnostic produced by `validate_pack`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ValidationIssue {
     pub severity: DoctorSeverity,
+    pub kind: ValidationIssueKind,
     pub path: String,
     pub message: String,
 }
@@ -46,37 +56,51 @@ pub fn validate_pack(pack: &PackFile, leak_ctx: &LeakScanContext) -> PackValidat
     ];
     let mut check = |path: String, text: Option<&String>, max_len: usize| {
         let Some(text) = text else { return };
-        let mut fail = |message: String| {
+        let mut fail = |kind: ValidationIssueKind, message: String| {
             issues.push(ValidationIssue {
                 severity: DoctorSeverity::Error,
+                kind,
                 path: path.clone(),
                 message,
             });
         };
         if text.len() > max_len {
             let len = text.len();
-            fail(format!("text exceeds max length ({len} > {max_len} bytes)"));
+            fail(
+                ValidationIssueKind::TextTooLong,
+                format!("text exceeds max length ({len} > {max_len} bytes)"),
+            );
         }
         if let Some(bad) = find_dangerous_char(text) {
             let cp = bad as u32;
-            fail(format!(
-                "contains disallowed control/bidi/zero-width character U+{cp:04X}"
-            ));
+            fail(
+                ValidationIssueKind::DangerousChar,
+                format!("contains disallowed control/bidi/zero-width character U+{cp:04X}"),
+            );
         }
         for (what, re) in &leaks {
             if let Some(m) = re.as_ref().and_then(|re| re.find(text)) {
-                fail(format!("possible {what} leak '{}'", m.as_str()));
+                fail(
+                    ValidationIssueKind::Leak,
+                    format!("possible {what} leak '{}'", m.as_str()),
+                );
             }
         }
         for host in leak_ctx.local_hostnames.iter().filter(|h| h.len() >= 3) {
             if text.contains(host) {
-                fail(format!("mentions local/fleet hostname '{host}'"));
+                fail(
+                    ValidationIssueKind::Leak,
+                    format!("mentions local/fleet hostname '{host}'"),
+                );
             }
         }
         if let Some(user) = leak_ctx.local_username.as_ref().filter(|u| u.len() >= 3)
             && (text.contains(&format!("/{user}/")) || text.contains(&format!("\\{user}\\")))
         {
-            fail(format!("mentions local username path '{user}'"));
+            fail(
+                ValidationIssueKind::Leak,
+                format!("mentions local username path '{user}'"),
+            );
         }
     };
 

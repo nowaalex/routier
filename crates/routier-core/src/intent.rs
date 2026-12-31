@@ -62,8 +62,7 @@ pub fn resolve_intent<'a>(
         return Ok(intent);
     }
 
-    let tokens: Vec<&str> = q
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+    let tokens: Vec<&str> = query_words(&q)
         .filter(|t| t.len() >= 2)
         .map(normalize_word)
         .collect();
@@ -108,6 +107,11 @@ pub fn resolve_intent<'a>(
     })
 }
 
+/// Split a query into identifier-like tokens (ignoring punctuation and whitespace).
+pub fn query_words(raw: &str) -> impl Iterator<Item = &str> {
+    raw.split(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '_')
+}
+
 fn normalize_word(w: &str) -> &str {
     match w {
         "tests" | "testing" => "test",
@@ -142,13 +146,18 @@ pub fn evaluate_intent(
             continue;
         }
         if let Some(obs) = local.tool(&pick.tool_id) {
+            let bin_name = obs.bin_name.clone().unwrap_or_else(|| pick.tool_id.clone());
             available_here.push(pick.tool_id.clone());
             picks.push(EvaluatedPick {
                 tool_id: pick.tool_id.clone(),
-                bin_name: obs.bin_name.clone().unwrap_or_else(|| pick.tool_id.clone()),
+                run: pick
+                    .run
+                    .iter()
+                    .map(|r| r.replace("{bin}", &bin_name))
+                    .collect(),
+                bin_name,
                 version: obs.version.clone(),
                 reason: pick.reason.clone(),
-                run: pick.run.clone(),
                 source: pick.source.clone(),
                 third_party: pick.third_party,
             });
