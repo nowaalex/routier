@@ -632,4 +632,16 @@ fn v03_ux_security_and_upgrade_guards() {
         .assert()
         .success()
         .stderr(predicate::str::contains("rejected cyclic group parent"));
+
+    // 9. Multi-word `pick <tool> <tag>` preserves inferred tags alongside CLI flags
+    fs::write(
+        cfg_dir.join("config.toml"),
+        "schema = 1\n[hosts.box-a]\ntags = [\"alpha\"]\n",
+    )
+    .unwrap();
+    routier_cmd(&home)
+        .args(["pick", "--offline", "git", "alpha"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("missing tag 'alpha'"));
 }

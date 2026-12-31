@@ -365,7 +365,7 @@ fn execute(mut cli: Cli) -> CliRes {
             let q = (!joined.trim().is_empty()).then_some(joined.as_str());
             let mut req = resolve_pick_query(&env, q)?;
             req.require_tools.extend(need);
-            req.require_tags = tag;
+            req.require_tags.extend(tag);
             if let Some(g) = gpu.as_deref() {
                 req.require_gpu = Some(parse_gpu_filter(g)?);
             }
