@@ -1,4 +1,4 @@
-#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/pack.schema.json
+#:schema ../../../schemas/pack.schema.json
 schema = 1
 
 [pack]

@@ -41,21 +41,29 @@ Prebuilt archives (`tar.gz` / `zip`) and `SHA256SUMS.txt` are available on [GitH
 Zero config required on a single machine:
 
 ```sh
-# 1. Compact host summary + categorized installed tools
+# One-command onboarding: creates config + installs skills into detected coding agents
+routier setup --discover
+
+# Compact host summary for coding agents
 routier
 
-# 2. Which installed tool fits a task, with exact commands & caveats
-routier for rust
-routier for search
+# Human-readable fleet atlas (what each host is for + task matrix)
+routier guide
 
-# 3. Install a compact SKILL.md for coding agents (Claude Code, Codex, Gemini, .agents)
-routier skill install --agent all
+# Live evidence-based host recommendation for a task
+routier pick build --need cargo
 ```
 
-Optional starter config for personal overrides, custom probes, or a multi-host SSH fleet:
+You can also install the agent skill via the [Agent Skills](https://skills.sh) ecosystem:
 
 ```sh
-routier init
+npx skills add nowaalex/routier
+```
+
+To onboard a remote Linux/macOS SSH peer in one command:
+
+```sh
+routier bootstrap <host> --copy-config
 ```
 
 ---
@@ -67,6 +75,8 @@ routier init
 | `routier` | Compact host hardware/GPU/power summary and categorized tools (`--view agent\|tree\|minimal`, `--all`) |
 | `routier ls [group]` | Full hierarchical tool tree (or drill into one branch like `routier ls rust`) |
 | `routier for <intent>` | Installed tool picks, exact commands, caveats, and peer hints (`routier for list` to list all) |
+| `routier guide` | Human-readable fleet atlas: host strengths/caveats + task-to-host matrix |
+| `routier pick [intent]` | Evidence-based host recommendation (`--need <tools>`, `--tag`, `--prefer`) |
 | `routier has <tool...>` | Live availability and versions across local + fleet hosts (supports package/crate aliases) |
 | `routier hosts` | Parallel live status of all configured SSH hosts with offline cache fallback |
 | `routier doctor` | Declarative cross-host drift, sysctl, env, and custom service checks |
@@ -74,7 +84,9 @@ routier init
 | `routier refresh` | Rebuild version and GPU caches |
 | `routier pack list\|check [file]` | List active packs or validate & leak-scan a shareable pack |
 | `routier trust [path]` | Approve or revoke a repo-local `.routier.toml` by SHA-256 digest |
-| `routier skill install\|print` | Generate or install a tailored `SKILL.md` (copy with version stamp) |
+| `routier setup [--discover]` | One-command onboarding: starter config (with SSH/Tailscale discovery) + agent skills |
+| `routier bootstrap <host>` | Install `routier` onto a remote SSH peer (streams local binary if same OS/arch) |
+| `routier skill install\|print` | Auto-detect installed coding agents and install/check tailored `SKILL.md` (`--agent auto`, `--check`) |
 
 Pass `--json` to any read command for machine-readable output, `--fresh` to bypass caches, or `--offline` to skip SSH.
 

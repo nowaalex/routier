@@ -6,7 +6,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.95"
 license = "MIT OR Apache-2.0"
@@ -43,6 +43,8 @@ cast_sign_loss = "allow"
 assigning_clones = "allow"
 
 [workspace.dependencies]
+anstream = "1.0"
+anstyle = "1.0"
 assert_cmd = "2.2"
 clap = { version = "4.6", features = ["derive", "env", "wrap_help"] }
 clap_complete = "4.6"
@@ -51,6 +53,7 @@ etcetera = "0.11"
 indexmap = { version = "2.15", features = ["serde"] }
 insta = { version = "1.49", features = ["json"] }
 predicates = "3.1"
+proc-macro2 = { version = "1.0", features = ["span-locations"] }
 process-wrap = { version = "11.1", features = ["std"] }
 proptest = "1.12"
 regex-lite = "0.1"
@@ -59,6 +62,7 @@ serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 sha2 = "0.11"
 starship-battery = "0.12"
+syn = { version = "2.0", features = ["full", "visit"] }
 sysinfo = { version = "0.40", default-features = false, features = ["system", "gpu"] }
 tempfile = "3.27"
 thiserror = "2.0"

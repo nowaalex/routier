@@ -72,6 +72,8 @@ pub struct UserConfig {
     #[serde(default)]
     pub hosts: IndexMap<HostId, HostConfig>,
     #[serde(default)]
+    pub pick: IndexMap<EntityId, PickRule>,
+    #[serde(default)]
     pub doctor: IndexMap<EntityId, DoctorRule>,
 }
 
@@ -417,6 +419,10 @@ pub struct HostConfig {
     pub tags: Vec<EntityId>,
     #[serde(default)]
     pub bin: Option<String>,
+    /// Optional command template showing agents how to run commands on this host
+    /// (e.g. `layr snap -m wip && layr run --on {host} -- {cmd}` or `ssh {host} -- {cmd}`).
+    #[serde(default)]
+    pub exec_hint: Option<String>,
     #[serde(default)]
     pub unique: Vec<String>,
     #[serde(default)]
@@ -465,6 +471,38 @@ pub struct DoctorScope {
     pub hosts: Vec<HostId>,
     #[serde(default)]
     pub exclude_hosts: Vec<HostId>,
+}
+
+/// Declarative host-selection rule for `routier pick <intent>` and `routier guide`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PickRule {
+    #[serde(default)]
+    pub require_tools: Vec<EntityId>,
+    #[serde(default)]
+    pub require_tags: Vec<EntityId>,
+    #[serde(default)]
+    pub require_os: Vec<OsKind>,
+    #[serde(default)]
+    pub prefer_tags: Vec<EntityId>,
+    #[serde(default)]
+    pub prefer_ac: Option<bool>,
+    #[serde(default)]
+    pub order: Vec<PickSortKey>,
+}
+
+/// Deterministic ranking criterion for `routier pick`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(feature = "schema", derive(JsonSchema))]
+#[serde(rename_all = "kebab-case")]
+pub enum PickSortKey {
+    PreferTags,
+    AcPower,
+    AvailableMemoryDesc,
+    LowLoad,
+    ThreadsDesc,
+    HostId,
 }
 
 /// Finding severity level in `routier doctor`.

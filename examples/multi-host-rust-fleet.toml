@@ -1,5 +1,7 @@
-#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/config.schema.json
+#:schema ../schemas/config.schema.json
 # Example multi-host Routier user configuration (~/.config/routier/config.toml).
+# When copying into ~/.config/routier/config.toml, switch line 1 to:
+#   #:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/config.schema.json
 # Demonstrates custom trusted probes, fleet topology, host-expected probe states,
 # personal tool hierarchy overrides, and declarative cross-host doctor rules.
 
@@ -69,6 +71,7 @@ hosts = ["build-hub", "home-worker", "laptop"]
 ssh = "build-hub"
 role = "hub / heavy builds"
 tags = ["linux", "builder", "hub"]
+exec_hint = "layr snap -m 'wip' && layr -p <proj> run --on {host} -- <cmd>"
 unique = ["16c/32t 64GiB", "2x2TB NVMe"]
 avoid = ["No Docker installed"]
 probes = { layr = "hub/running" }
@@ -88,6 +91,17 @@ tags = ["linux", "desktop", "docker"]
 unique = ["8c/16t 32GiB", "Wayland desktop"]
 avoid = ["Often on battery; offload heavy builds to hub"]
 probes = { layr = "continuous" }
+
+[pick.build]
+require_tools = ["cargo"]
+prefer_tags = ["hub", "builder"]
+prefer_ac = true
+order = ["prefer-tags", "ac-power", "available-memory-desc", "threads-desc"]
+
+[pick.desktop]
+require_tools = ["docker"]
+prefer_tags = ["docker"]
+prefer_ac = true
 
 # Declarative cross-host doctor rules
 [doctor.rustc-drift]

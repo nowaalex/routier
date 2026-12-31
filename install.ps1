@@ -65,6 +65,8 @@ try {
 
     Write-Host "Installed routier to $DestExe"
     & $DestExe --version
+    Write-Host ""
+    Write-Host "Next step: run 'routier setup' to install agent skills and create config."
 } finally {
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $TmpDir
 }

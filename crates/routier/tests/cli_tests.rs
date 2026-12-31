@@ -357,6 +357,114 @@ fn example_configs_parse_under_strict_schema() {
     assert_eq!(parsed.doctor.len(), 4);
 }
 
+#[test]
+fn skill_auto_detect_finds_existing_profiles_and_check_detects_staleness() {
+    let fake_home = TempDir::new().unwrap();
+    fs::create_dir_all(fake_home.path().join(".claude")).unwrap();
+    fs::create_dir_all(fake_home.path().join(".claude-work")).unwrap();
+    fs::create_dir_all(fake_home.path().join(".codex")).unwrap();
+    fs::create_dir_all(fake_home.path().join(".config").join("opencode")).unwrap();
+
+    let detected = routier::skill::detect_installed_agent_dirs(fake_home.path());
+    assert!(
+        detected
+            .iter()
+            .any(|p| p.ends_with(".agents/skills/routier")
+                || p.ends_with(".agents\\skills\\routier"))
+    );
+    assert!(
+        detected
+            .iter()
+            .any(|p| p.ends_with(".claude/skills/routier")
+                || p.ends_with(".claude\\skills\\routier"))
+    );
+    assert!(
+        detected
+            .iter()
+            .any(|p| p.ends_with(".claude-work/skills/routier")
+                || p.ends_with(".claude-work\\skills\\routier"))
+    );
+    assert!(detected.iter().any(|p| p.ends_with(".codex/skills/routier") || p.ends_with(".codex\\skills\\routier")));
+    assert!(detected.iter().any(
+        |p| p.ends_with("opencode/skills/routier") || p.ends_with("opencode\\skills\\routier")
+    ));
+    // Cursor was NOT created, so it must NOT be targeted
+    assert!(
+        !detected
+            .iter()
+            .any(|p| p.to_string_lossy().contains(".cursor"))
+    );
+
+    // Install + check lifecycle via explicit --dir
+    let skill_dir = fake_home.path().join("custom-skill");
+    let home = TempDir::new().unwrap();
+    routier_cmd(&home)
+        .args(["skill", "install", "--check", "--dir"])
+        .arg(&skill_dir)
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("miss"));
+
+    routier_cmd(&home)
+        .args(["skill", "install", "--dir"])
+        .arg(&skill_dir)
+        .assert()
+        .success();
+
+    routier_cmd(&home)
+        .args(["skill", "install", "--check", "--dir"])
+        .arg(&skill_dir)
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("ok"));
+}
+
+#[test]
+fn setup_and_bootstrap_parsers_and_guide_pick_cli_work() {
+    let ssh_cfg = r"
+# Comment
+Host build-hub worker-1
+  User alex
+Host *.internal
+  User ignore
+Host !excluded
+  User ignore
+";
+    assert_eq!(
+        routier::setup::parse_ssh_config_hosts(ssh_cfg),
+        vec!["build-hub", "worker-1"]
+    );
+
+    let ts = r#"{"Peer":{"k1":{"HostName":"box-a.tail.ts.net"},"k2":{"HostName":"box-b"}}}"#;
+    assert_eq!(
+        routier::setup::parse_tailscale_status_hosts(ts),
+        vec!["box-a", "box-b"]
+    );
+
+    assert_eq!(
+        routier::bootstrap::parse_uname_sm("Linux x86_64"),
+        ("linux", "x86_64")
+    );
+    assert_eq!(
+        routier::bootstrap::parse_uname_sm("Darwin arm64"),
+        ("macos", "aarch64")
+    );
+
+    let home = TempDir::new().unwrap();
+    routier_cmd(&home)
+        .args(["guide"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("== Fleet Hosts =="))
+        .stdout(predicate::str::contains("== Tasks & Recommended Hosts =="));
+
+    routier_cmd(&home)
+        .args(["pick", "build"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("pick [build]:"));
+}
+
 #[cfg(feature = "schema")]
 #[test]
 fn committed_json_schemas_are_up_to_date() {
@@ -384,8 +492,11 @@ fn committed_json_schemas_are_up_to_date() {
         "rpc-response.schema.json",
     ] {
         let committed = fs::read_to_string(workspace_schemas.join(name))
-            .unwrap_or_else(|e| panic!("missing committed schema {name}: {e}"));
-        let fresh = fs::read_to_string(generated.path().join(name)).unwrap();
+            .unwrap_or_else(|e| panic!("missing committed schema {name}: {e}"))
+            .replace("\r\n", "\n");
+        let fresh = fs::read_to_string(generated.path().join(name))
+            .unwrap()
+            .replace("\r\n", "\n");
         assert_eq!(
             committed, fresh,
             "schema {name} is stale; run `cargo run --features schema -- schema --write-dir schemas`"

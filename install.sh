@@ -95,6 +95,8 @@ main() {
 
     say "Installed routier to ${INSTALL_DIR}/routier"
     "${INSTALL_DIR}/routier" --version || true
+    say ""
+    say "Next step: run 'routier setup' to install agent skills and create config."
 
     case ":${PATH}:" in
         *":${INSTALL_DIR}:"*) ;;

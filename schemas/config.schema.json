@@ -86,6 +86,16 @@
         "type": "string"
       }
     },
+    "pick": {
+      "type": "object",
+      "additionalProperties": false,
+      "default": {},
+      "patternProperties": {
+        "^[a-z0-9][a-z0-9._-]*$": {
+          "$ref": "#/$defs/PickRule"
+        }
+      }
+    },
     "probes": {
       "type": "object",
       "additionalProperties": false,
@@ -696,6 +706,14 @@
           ],
           "default": null
         },
+        "exec_hint": {
+          "description": "Optional command template showing agents how to run commands on this host\n(e.g. `layr snap -m wip && layr run --on {host} -- {cmd}` or `ssh {host} -- {cmd}`).",
+          "type": [
+            "string",
+            "null"
+          ],
+          "default": null
+        },
         "probes": {
           "type": "object",
           "additionalProperties": false,
@@ -883,6 +901,67 @@
         }
       },
       "additionalProperties": false
+    },
+    "PickRule": {
+      "description": "Declarative host-selection rule for `routier pick <intent>` and `routier guide`.",
+      "type": "object",
+      "properties": {
+        "order": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/PickSortKey"
+          }
+        },
+        "prefer_ac": {
+          "type": [
+            "boolean",
+            "null"
+          ],
+          "default": null
+        },
+        "prefer_tags": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "require_os": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/OsKind"
+          }
+        },
+        "require_tags": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        },
+        "require_tools": {
+          "type": "array",
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/EntityId"
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "PickSortKey": {
+      "description": "Deterministic ranking criterion for `routier pick`.",
+      "type": "string",
+      "enum": [
+        "prefer-tags",
+        "ac-power",
+        "available-memory-desc",
+        "low-load",
+        "threads-desc",
+        "host-id"
+      ]
     },
     "PickSpec": {
       "description": "Tool recommendation inside an intent.",

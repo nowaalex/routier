@@ -4,8 +4,8 @@ set shell := ["bash", "-euo", "pipefail", "-c"]
 # Default recipe: run full local quality gate
 default: check
 
-# Full verification gate (format, strict clippy, tests, schemas, packs, deny, shear, toml, shellcheck)
-check: fmt-check clippy test schemas-check pack-check deny shear toml-check shellcheck
+# Full verification gate (format, strict clippy, tests, token budgets, schemas, packs, deny, shear, toml, shellcheck)
+check: fmt-check clippy test token-budget schemas-check pack-check deny shear toml-check shellcheck
 
 # Format Rust and TOML sources
 fmt:
@@ -31,6 +31,10 @@ test-all:
 # Run extended Layer 1 property tests (512 random cases per property)
 proptest:
     PROPTEST_CASES=512 cargo nextest run --workspace --all-features --test proptest_core --test metadata_tests
+
+# Run AST production token-budget & core purity guard (with per-file report)
+token-budget:
+    cargo test --test token_budget_guard -- --nocapture
 
 # Regenerate JSON Schemas from Rust types
 schemas:

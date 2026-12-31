@@ -1,9 +1,12 @@
+pub mod bootstrap;
 pub mod builtins;
 pub mod cache;
 pub mod cli;
 pub mod config;
+pub mod guide;
 pub mod probe;
 pub mod render;
+pub mod setup;
 pub mod skill;
 pub mod ssh;
 pub mod trust;

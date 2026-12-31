@@ -635,3 +635,110 @@ fn wire_protocol_ignores_motd_noise_and_escapes_non_ascii() {
     assert_eq!(decoded.facts.unwrap().hw.cpu, "AMD Ryzen™ 9 — тест");
     assert!(decode_response(&noisy_stdout, "wrong-id").is_err());
 }
+
+#[test]
+fn pick_filters_hard_constraints_ranks_ac_and_explains_rejections() {
+    use routier_core::facts::{HardwareFacts, LiveFacts, PowerState};
+    use routier_core::model::{PickRule, PickSortKey};
+    use routier_core::pick::{HostPickCandidate, PickRequest, evaluate_pick};
+
+    let cat = compile_catalog(&[], &UserConfig::default(), None);
+
+    let mk_facts =
+        |host: &str, free_gib: f64, threads: usize, power: PowerState, has_docker: bool| {
+            let mut tools = BTreeMap::new();
+            if has_docker {
+                tools.insert(
+                    "docker".to_owned(),
+                    ToolObservation {
+                        status: ToolStatus::Present,
+                        version: Some("29.0".to_owned()),
+                        version_source: VersionSource::Subprocess,
+                        bin_name: Some("docker".to_owned()),
+                        path: None,
+                        resolved_path: None,
+                        is_shim: false,
+                    },
+                );
+            }
+            HostFacts {
+                host: host.to_owned(),
+                os: "linux".to_owned(),
+                arch: "x86_64".to_owned(),
+                hw: HardwareFacts {
+                    threads,
+                    mem_gib: 32.0,
+                    ..HardwareFacts::default()
+                },
+                live: LiveFacts {
+                    free_gib,
+                    load_1m: Some(0.5),
+                    power,
+                },
+                tools,
+                ..HostFacts::default()
+            }
+        };
+
+    let hosts = vec![
+        HostPickCandidate {
+            host: "hub".to_owned(),
+            is_local: true,
+            online: true,
+            facts: Some(mk_facts("hub", 50.0, 32, PowerState::Ac, false)),
+            config: HostConfig {
+                role: Some("hub".to_owned()),
+                ..HostConfig::default()
+            },
+        },
+        HostPickCandidate {
+            host: "worker".to_owned(),
+            is_local: false,
+            online: true,
+            facts: Some(mk_facts("worker", 28.0, 20, PowerState::Ac, true)),
+            config: HostConfig {
+                role: Some("worker".to_owned()),
+                exec_hint: Some("ssh {host} -- <cmd>".to_owned()),
+                ..HostConfig::default()
+            },
+        },
+        HostPickCandidate {
+            host: "laptop".to_owned(),
+            is_local: false,
+            online: true,
+            facts: Some(mk_facts(
+                "laptop",
+                29.0,
+                16,
+                PowerState::Battery {
+                    percent: 65,
+                    charging: false,
+                },
+                true,
+            )),
+            config: HostConfig {
+                role: Some("laptop".to_owned()),
+                ..HostConfig::default()
+            },
+        },
+    ];
+
+    let rule = PickRule {
+        require_tools: vec![EntityId::parse("docker").unwrap()],
+        prefer_ac: Some(true),
+        order: vec![PickSortKey::AcPower, PickSortKey::AvailableMemoryDesc],
+        ..PickRule::default()
+    };
+    let req = PickRequest {
+        intent: Some("containers".to_owned()),
+        ..PickRequest::default()
+    };
+
+    let report = evaluate_pick(&cat, Some(&rule), &req, &hosts);
+    let winner = report.winner.expect("worker wins on AC with docker");
+    assert_eq!(winner.host, "worker");
+    assert_eq!(winner.exec_hint.as_deref(), Some("ssh worker -- <cmd>"));
+    assert_eq!(report.rejected.len(), 1);
+    assert_eq!(report.rejected[0].host, "hub");
+    assert!(report.rejected[0].reasons[0].contains("missing docker"));
+}

@@ -10,6 +10,7 @@ pub mod facts;
 pub mod intent;
 pub mod merge;
 pub mod model;
+pub mod pick;
 pub mod types;
 pub mod validate;
 pub mod wire;

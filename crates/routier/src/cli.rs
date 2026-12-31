@@ -3,26 +3,30 @@ use std::fs;
 use std::io::{self, BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 
-use clap::{CommandFactory, Parser, Subcommand};
+use clap::{CommandFactory, Parser, Subcommand, ValueEnum};
 use clap_complete::Shell;
 
 use routier_core::doctor::{HostDoctorSnapshot, evaluate_doctor};
 use routier_core::intent::{evaluate_intent, resolve_intent};
-use routier_core::model::PackFile;
+use routier_core::model::{PackFile, PickSortKey};
+use routier_core::pick::{PickRequest, evaluate_pick};
 use routier_core::types::SCHEMA_VERSION;
 use routier_core::validate::{LeakScanContext, validate_pack};
 use routier_core::wire::{
     MAX_RPC_REQUEST_BYTES, PROTOCOL_VERSION, RpcOp, RpcRequest, RpcResponse, encode_response,
 };
 
+use crate::bootstrap::run_bootstrap;
 use crate::builtins::all_builtin_packs;
 use crate::config::{find_repo_root, load_environment};
+use crate::guide::{build_pick_candidates, render_guide, render_pick};
 use crate::probe::{ProbeOptions, check_specific_tools, collect_local_facts};
 use crate::render::{
     render_doctor, render_has, render_hosts, render_intent, render_pack_validation, render_summary,
     render_tree_view, render_why,
 };
-use crate::skill::{generate_skill_md, install_skill};
+use crate::setup::{render_starter_config, run_setup};
+use crate::skill::{SkillCheckState, check_installed_skills, generate_skill_md, install_skill};
 use crate::ssh::{FetchOptions, fetch_fleet, load_cached_peers};
 use crate::trust::TrustStore;
 
@@ -54,23 +58,56 @@ pub struct Cli {
     pub command: Option<Commands>,
 }
 
+/// CLI preference override for `routier pick --prefer`.
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum PreferOpt {
+    Tags,
+    Ac,
+    FreeRam,
+    LowLoad,
+    Threads,
+}
+
+impl From<PreferOpt> for PickSortKey {
+    fn from(value: PreferOpt) -> Self {
+        match value {
+            PreferOpt::Tags => Self::PreferTags,
+            PreferOpt::Ac => Self::AcPower,
+            PreferOpt::FreeRam => Self::AvailableMemoryDesc,
+            PreferOpt::LowLoad => Self::LowLoad,
+            PreferOpt::Threads => Self::ThreadsDesc,
+        }
+    }
+}
+
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Show full hierarchical tool tree (optionally filtered to one group)
-    Ls {
-        /// Optional group ID to inspect
-        group: Option<String>,
-    },
+    Ls { group: Option<String> },
 
     /// Recommend tools, exact commands, and caveats for a workflow intent
-    For {
-        /// Intent ID, alias, or tool ID (omit or pass `list` to list intents)
+    For { intent: Option<String> },
+
+    /// Human-readable fleet atlas: what each host is for and where to run each task
+    Guide,
+
+    /// Evidence-based host recommendation for a task or set of required tools
+    Pick {
+        /// Optional intent name (loads `[pick.<intent>]` rules if defined)
         intent: Option<String>,
+        /// Comma-separated required tool IDs or aliases (e.g. `--need docker,chrome`)
+        #[arg(long, value_delimiter = ',')]
+        need: Vec<String>,
+        /// Comma-separated required host tags (e.g. `--tag linux,builder`)
+        #[arg(long, value_delimiter = ',')]
+        tag: Vec<String>,
+        /// Priority preference override
+        #[arg(long, value_enum)]
+        prefer: Option<PreferOpt>,
     },
 
     /// Check live availability and versions of one or more tools across hosts
     Has {
-        /// Tool IDs, aliases, or executable names
         #[arg(required = true)]
         tools: Vec<String>,
     },
@@ -82,10 +119,7 @@ pub enum Commands {
     Doctor,
 
     /// Explain where a tool definition came from and how it was detected
-    Why {
-        /// Tool ID or alias
-        tool: String,
-    },
+    Why { tool: String },
 
     /// Rebuild local version and GPU caches and print fresh summary
     Refresh,
@@ -98,25 +132,43 @@ pub enum Commands {
 
     /// Trust or revoke a repo-local `.routier.toml` file by SHA-256 digest
     Trust {
-        /// Path to `.routier.toml` (defaults to current repo)
         path: Option<PathBuf>,
-        /// Revoke trust for the file
         #[arg(long)]
         revoke: bool,
-        /// List all trusted files
         #[arg(long)]
         list: bool,
     },
 
-    /// Generate or install a tailored SKILL.md for coding agents
+    /// Generate, check, or install a tailored SKILL.md for coding agents
     Skill {
         #[command(subcommand)]
         action: SkillCmd,
     },
 
+    /// One-command onboarding: create config, optionally discover SSH peers, and install agent skills
+    Setup {
+        /// Scan `~/.ssh/config` and `tailscale` for candidate SSH hosts
+        #[arg(long)]
+        discover: bool,
+        /// Overwrite an existing config file
+        #[arg(long)]
+        force: bool,
+    },
+
+    /// Install `routier` onto a remote SSH peer (streams local binary if same OS/arch)
+    Bootstrap {
+        /// Target host ID (or SSH alias)
+        host: String,
+        /// Remote install path override (defaults to `.local/bin/routier`)
+        #[arg(long)]
+        bin: Option<String>,
+        /// Also sync local `~/.config/routier/config.toml` to the remote host
+        #[arg(long)]
+        copy_config: bool,
+    },
+
     /// Write a starter `~/.config/routier/config.toml`
     Init {
-        /// Overwrite an existing config file
         #[arg(long)]
         force: bool,
     },
@@ -127,7 +179,6 @@ pub enum Commands {
     /// Print or write JSON Schemas for packs, config, and wire protocol
     #[cfg(feature = "schema")]
     Schema {
-        /// Write `pack.schema.json`, `config.schema.json`, `repo.schema.json` into directory
         #[arg(long)]
         write_dir: Option<PathBuf>,
     },
@@ -142,21 +193,24 @@ pub enum PackCmd {
     /// List active packs in priority order
     List,
     /// Validate built-in packs or a specific pack TOML file (including leak checks)
-    Check {
-        /// Optional path to a pack TOML file to validate
-        path: Option<PathBuf>,
-    },
+    Check { path: Option<PathBuf> },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum SkillCmd {
     /// Print generated SKILL.md to stdout
     Print,
-    /// Install SKILL.md into agent skill directory (copy with version stamp)
+    /// Install SKILL.md into detected coding-agent directories (copy with version stamp)
     Install {
-        /// Target agent: agents | claude | codex | gemini | all
-        #[arg(long, default_value = "agents")]
+        /// Target agent: auto | agents | claude | codex | gemini | opencode | cursor | windsurf | all
+        #[arg(long, default_value = "auto")]
         agent: String,
+        /// Explicit destination directory override
+        #[arg(long)]
+        dir: Option<PathBuf>,
+        /// Check whether installed skills are up-to-date without writing files
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -176,7 +230,6 @@ fn execute(cli: Cli) -> Result<i32, String> {
     let cwd = std::env::current_dir().map_err(|e| format!("failed to get cwd: {e}"))?;
     let repo_root = find_repo_root(&cwd);
 
-    // Commands that don't require loading config/probing
     match cli.command {
         Some(Commands::Completions { shell }) => {
             let mut cmd = Cli::command();
@@ -186,6 +239,7 @@ fn execute(cli: Cli) -> Result<i32, String> {
         #[cfg(feature = "schema")]
         Some(Commands::Schema { write_dir }) => cmd_schema(write_dir.as_deref()),
         Some(Commands::Init { force }) => cmd_init(force),
+        Some(Commands::Setup { discover, force }) => run_setup(&cwd, discover, force),
         other => execute_with_env(
             Cli {
                 command: other,
@@ -200,6 +254,8 @@ fn execute(cli: Cli) -> Result<i32, String> {
 fn execute_with_env(cli: Cli, cwd: &Path, repo_root: Option<&Path>) -> Result<i32, String> {
     let env = load_environment(cwd).map_err(|e| e.to_string())?;
     let cache = env.paths.cache();
+    let use_tty_style =
+        !cli.json && io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none();
 
     match cli.command {
         Some(Commands::Rpc) => cmd_rpc(&env, repo_root),
@@ -211,24 +267,16 @@ fn execute_with_env(cli: Cli, cwd: &Path, repo_root: Option<&Path>) -> Result<i3
             revoke,
             list,
         ),
-        Some(Commands::Skill { action }) => {
-            let host = crate::probe::hw::hostname();
-            let md = generate_skill_md(&env.catalog, &env.user, &host);
-            match action {
-                SkillCmd::Print => {
-                    print!("{md}");
-                    Ok(0)
-                }
-                SkillCmd::Install { agent } => {
-                    let installed = install_skill(&md, &agent)?;
-                    for p in installed {
-                        println!("installed -> {}", p.display());
-                    }
-                    Ok(0)
-                }
-            }
-        }
+        Some(Commands::Bootstrap {
+            host,
+            bin,
+            copy_config,
+        }) => run_bootstrap(&host, bin.as_deref(), copy_config, &env.user, &env.paths),
+        Some(Commands::Skill { action }) => cmd_skill(&env, action),
         Some(Commands::For { intent }) => {
+            cmd_for(&env, repo_root, intent.as_deref(), cli.fresh, cli.json)
+        }
+        Some(Commands::Guide) => {
             let facts = collect_local_facts(
                 &env.catalog,
                 &env.user,
@@ -240,38 +288,110 @@ fn execute_with_env(cli: Cli, cwd: &Path, repo_root: Option<&Path>) -> Result<i3
                     ..ProbeOptions::default()
                 },
             );
-            let q = intent.as_deref().unwrap_or("list");
-            if q.eq_ignore_ascii_case("list") {
-                if cli.json {
-                    let map: indexmap::IndexMap<&str, &str> = env
-                        .catalog
-                        .intents
-                        .iter()
-                        .map(|(k, v)| (k.as_str(), v.title.as_str()))
-                        .collect();
-                    println!(
-                        "{}",
-                        serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?
+            let local_host = facts.host.clone();
+            let results = fetch_fleet(
+                &env.user,
+                facts,
+                BTreeMap::default(),
+                &cache,
+                &FetchOptions {
+                    fresh: cli.fresh,
+                    offline: cli.offline,
+                    ..FetchOptions::default()
+                },
+            );
+            if cli.json {
+                let candidates = build_pick_candidates(&env.user, &local_host, &results);
+                let mut intent_picks = serde_json::Map::new();
+                for intent_id in env.catalog.intents.keys() {
+                    let rule = env.user.pick.get(intent_id.as_str());
+                    let req = PickRequest {
+                        intent: Some(intent_id.clone()),
+                        allow_offline: cli.offline,
+                        ..PickRequest::default()
+                    };
+                    let report = evaluate_pick(&env.catalog, rule, &req, &candidates);
+                    intent_picks.insert(
+                        intent_id.clone(),
+                        serde_json::to_value(report).map_err(|e| e.to_string())?,
                     );
-                } else {
-                    for (k, v) in &env.catalog.intents {
-                        println!("{k:<12} {}", v.title);
-                    }
                 }
-                return Ok(0);
+                let payload = serde_json::json!({
+                    "hosts": results.iter().map(|r| serde_json::json!({
+                        "host": r.host,
+                        "online": r.online,
+                        "meta": env.user.hosts.get(r.host.as_str()),
+                        "facts": r.facts,
+                    })).collect::<Vec<_>>(),
+                    "tasks": intent_picks,
+                });
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                let text = render_guide(
+                    &env.catalog,
+                    &env.user,
+                    &local_host,
+                    &results,
+                    cli.offline,
+                    use_tty_style,
+                );
+                write_auto(&text)?;
             }
-            let resolved = resolve_intent(&env.catalog, q).map_err(|e| e.to_string())?;
-            let peers = load_cached_peers(&env.user, &facts.host, &cache);
-            let eval = evaluate_intent(resolved, &facts, &env.repo_ctx, &peers);
+            Ok(0)
+        }
+        Some(Commands::Pick {
+            intent,
+            need,
+            tag,
+            prefer,
+        }) => {
+            let facts = collect_local_facts(
+                &env.catalog,
+                &env.user,
+                &env.repo_ctx,
+                repo_root,
+                &cache,
+                &ProbeOptions {
+                    fresh: cli.fresh,
+                    ..ProbeOptions::default()
+                },
+            );
+            let local_host = facts.host.clone();
+            let results = fetch_fleet(
+                &env.user,
+                facts,
+                BTreeMap::default(),
+                &cache,
+                &FetchOptions {
+                    fresh: cli.fresh,
+                    offline: cli.offline,
+                    ..FetchOptions::default()
+                },
+            );
+            let rule = intent.as_deref().and_then(|i| env.user.pick.get(i));
+            let candidates = build_pick_candidates(&env.user, &local_host, &results);
+            let req = PickRequest {
+                intent,
+                require_tools: need,
+                require_tags: tag,
+                require_os: Vec::new(),
+                prefer_override: prefer.map(Into::into),
+                allow_offline: cli.offline,
+            };
+            let report = evaluate_pick(&env.catalog, rule, &req, &candidates);
+            let has_winner = report.winner.is_some();
             if cli.json {
                 println!(
                     "{}",
-                    serde_json::to_string_pretty(&eval).map_err(|e| e.to_string())?
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
                 );
             } else {
-                print!("{}", render_intent(&eval));
+                write_auto(&render_pick(&report, use_tty_style))?;
             }
-            Ok(0)
+            Ok(i32::from(!has_winner))
         }
         Some(Commands::Ls { group }) => {
             let facts = collect_local_facts(
@@ -426,66 +546,7 @@ fn execute_with_env(cli: Cli, cwd: &Path, repo_root: Option<&Path>) -> Result<i3
             }
             Ok(0)
         }
-        Some(Commands::Doctor) => {
-            let mut sysctls = Vec::new();
-            let mut env_vars = Vec::new();
-            for rule in env.user.doctor.values() {
-                if let Some(k) = rule.fact.strip_prefix("sysctl.") {
-                    sysctls.push(k.to_owned());
-                } else if let Some(k) = rule.fact.strip_prefix("env.") {
-                    env_vars.push(k.to_owned());
-                }
-            }
-            let facts = collect_local_facts(
-                &env.catalog,
-                &env.user,
-                &env.repo_ctx,
-                repo_root,
-                &cache,
-                &ProbeOptions {
-                    fresh: true,
-                    extra_sysctls: sysctls.clone(),
-                    extra_env_vars: env_vars.clone(),
-                },
-            );
-            let fetched = fetch_fleet(
-                &env.user,
-                facts,
-                BTreeMap::default(),
-                &cache,
-                &FetchOptions {
-                    fresh: true,
-                    offline: cli.offline,
-                    sysctls,
-                    env_vars,
-                    ..FetchOptions::default()
-                },
-            );
-            let snapshots: Vec<HostDoctorSnapshot> = fetched
-                .into_iter()
-                .map(|hr| HostDoctorSnapshot {
-                    config: env
-                        .user
-                        .hosts
-                        .get(hr.host.as_str())
-                        .cloned()
-                        .unwrap_or_default(),
-                    host: hr.host,
-                    online: hr.online,
-                    facts: hr.facts,
-                })
-                .collect();
-            let report = evaluate_doctor(&env.user.doctor, &snapshots, &env.repo_ctx);
-            if cli.json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
-                );
-            } else {
-                print!("{}", render_doctor(&report));
-            }
-            Ok(i32::from(!report.ok))
-        }
+        Some(Commands::Doctor) => cmd_doctor(&env, repo_root, cli.offline, cli.json),
         None | Some(Commands::Refresh) => {
             let fresh = cli.fresh || matches!(cli.command, Some(Commands::Refresh));
             let facts = collect_local_facts(
@@ -528,10 +589,176 @@ fn execute_with_env(cli: Cli, cwd: &Path, repo_root: Option<&Path>) -> Result<i3
             }
             Ok(0)
         }
-        Some(Commands::Completions { .. } | Commands::Init { .. }) => Ok(0),
+        Some(Commands::Completions { .. } | Commands::Init { .. } | Commands::Setup { .. }) => {
+            Ok(0)
+        }
         #[cfg(feature = "schema")]
         Some(Commands::Schema { .. }) => Ok(0),
     }
+}
+
+fn write_auto(text: &str) -> Result<(), String> {
+    let mut out = anstream::stdout().lock();
+    out.write_all(text.as_bytes()).map_err(|e| e.to_string())?;
+    out.flush().map_err(|e| e.to_string())
+}
+
+fn cmd_skill(env: &crate::config::LoadedEnv, action: SkillCmd) -> Result<i32, String> {
+    let host = crate::probe::hw::hostname();
+    let md = generate_skill_md(&env.catalog, &env.user, &host);
+    match action {
+        SkillCmd::Print => {
+            print!("{md}");
+            Ok(0)
+        }
+        SkillCmd::Install { agent, dir, check } => {
+            if check {
+                let statuses = check_installed_skills(&md, &agent, dir.as_deref())?;
+                let mut all_fresh = true;
+                for (path, st) in statuses {
+                    let label = match st {
+                        SkillCheckState::UpToDate => "ok   ",
+                        SkillCheckState::Stale => {
+                            all_fresh = false;
+                            "stale"
+                        }
+                        SkillCheckState::Missing => {
+                            all_fresh = false;
+                            "miss "
+                        }
+                    };
+                    println!("{label} {}", path.display());
+                }
+                Ok(i32::from(!all_fresh))
+            } else {
+                let installed = install_skill(&md, &agent, dir.as_deref())?;
+                for p in installed {
+                    println!("installed -> {}", p.display());
+                }
+                Ok(0)
+            }
+        }
+    }
+}
+
+fn cmd_for(
+    env: &crate::config::LoadedEnv,
+    repo_root: Option<&Path>,
+    intent: Option<&str>,
+    fresh: bool,
+    as_json: bool,
+) -> Result<i32, String> {
+    let cache = env.paths.cache();
+    let facts = collect_local_facts(
+        &env.catalog,
+        &env.user,
+        &env.repo_ctx,
+        repo_root,
+        &cache,
+        &ProbeOptions {
+            fresh,
+            ..ProbeOptions::default()
+        },
+    );
+    let q = intent.unwrap_or("list");
+    if q.eq_ignore_ascii_case("list") {
+        if as_json {
+            let map: indexmap::IndexMap<&str, &str> = env
+                .catalog
+                .intents
+                .iter()
+                .map(|(k, v)| (k.as_str(), v.title.as_str()))
+                .collect();
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&map).map_err(|e| e.to_string())?
+            );
+        } else {
+            for (k, v) in &env.catalog.intents {
+                println!("{k:<12} {}", v.title);
+            }
+        }
+        return Ok(0);
+    }
+    let resolved = resolve_intent(&env.catalog, q).map_err(|e| e.to_string())?;
+    let peers = load_cached_peers(&env.user, &facts.host, &cache);
+    let eval = evaluate_intent(resolved, &facts, &env.repo_ctx, &peers);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&eval).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", render_intent(&eval));
+    }
+    Ok(0)
+}
+
+fn cmd_doctor(
+    env: &crate::config::LoadedEnv,
+    repo_root: Option<&Path>,
+    offline: bool,
+    as_json: bool,
+) -> Result<i32, String> {
+    let cache = env.paths.cache();
+    let mut sysctls = Vec::new();
+    let mut env_vars = Vec::new();
+    for rule in env.user.doctor.values() {
+        if let Some(k) = rule.fact.strip_prefix("sysctl.") {
+            sysctls.push(k.to_owned());
+        } else if let Some(k) = rule.fact.strip_prefix("env.") {
+            env_vars.push(k.to_owned());
+        }
+    }
+    let facts = collect_local_facts(
+        &env.catalog,
+        &env.user,
+        &env.repo_ctx,
+        repo_root,
+        &cache,
+        &ProbeOptions {
+            fresh: true,
+            extra_sysctls: sysctls.clone(),
+            extra_env_vars: env_vars.clone(),
+        },
+    );
+    let fetched = fetch_fleet(
+        &env.user,
+        facts,
+        BTreeMap::default(),
+        &cache,
+        &FetchOptions {
+            fresh: true,
+            offline,
+            sysctls,
+            env_vars,
+            ..FetchOptions::default()
+        },
+    );
+    let snapshots: Vec<HostDoctorSnapshot> = fetched
+        .into_iter()
+        .map(|hr| HostDoctorSnapshot {
+            config: env
+                .user
+                .hosts
+                .get(hr.host.as_str())
+                .cloned()
+                .unwrap_or_default(),
+            host: hr.host,
+            online: hr.online,
+            facts: hr.facts,
+        })
+        .collect();
+    let report = evaluate_doctor(&env.user.doctor, &snapshots, &env.repo_ctx);
+    if as_json {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+        );
+    } else {
+        print!("{}", render_doctor(&report));
+    }
+    Ok(i32::from(!report.ok))
 }
 
 fn cmd_rpc(env: &crate::config::LoadedEnv, repo_root: Option<&Path>) -> Result<i32, String> {
@@ -688,7 +915,6 @@ fn cmd_trust(
     }
 
     let bytes = fs::read(&target).map_err(|e| format!("cannot read {}: {e}", target.display()))?;
-    // Verify valid RepoConfig before trusting
     let raw = String::from_utf8_lossy(&bytes);
     let _: routier_core::model::RepoConfig =
         toml::from_str(&raw).map_err(|e| format!("invalid .routier.toml:\n{e}"))?;
@@ -710,34 +936,7 @@ fn cmd_init(force: bool) -> Result<i32, String> {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
     }
     let host = crate::probe::hw::hostname();
-    let template = format!(
-        "#:schema https://raw.githubusercontent.com/nowaalex/routier/main/schemas/config.schema.json\n\
-         # Routier user configuration\n\
-         schema = 1\n\
-         \n\
-         # Active packs in low-to-high priority order (built-ins + optional local .toml files)\n\
-         packs = [\"std/base\", \"std/rust\", \"std/web\", \"std/python\", \"std/go\", \"std/profile\", \"std/debug\", \"std/desktop\"]\n\
-         default_view = \"agent\"\n\
-         \n\
-         # Local host metadata (add more [hosts.<name>] entries for an SSH fleet)\n\
-         [hosts.{host}]\n\
-         role = \"workstation\"\n\
-         tags = [\"dev\"]\n\
-         \n\
-         # Example: move a tool to a personal group or hide an unwanted tool\n\
-         # [groups.favourites]\n\
-         # title = \"Favourites\"\n\
-         # rank = 1\n\
-         # [tools.rg]\n\
-         # in = \"favourites\"\n\
-         # [tools.sccache]\n\
-         # remove = true\n\
-         \n\
-         # Example: declarative doctor check\n\
-         # [doctor.rustc-drift]\n\
-         # fact = \"tool.rustc.version\"\n\
-         # assert = {{ kind = \"same-fleet\" }}\n"
-    );
+    let template = render_starter_config(&host, &[]);
     fs::write(&paths.config_file, template).map_err(|e| e.to_string())?;
     println!("created {}", paths.config_file.display());
     Ok(0)
